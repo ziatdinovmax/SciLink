@@ -309,6 +309,18 @@ forced into a Voigt) even at R² ≈ 0.96. When it is True, escalate the model
 (add an environment, switch to `fit_quad_ct` / `fit_jcoupled_multiplet`) rather
 than accept the fit on R² alone.
 
+**Plotting (NMR display conventions; these replace the generic plot guidance for NMR).**
+`visualization.png` is read by NMR spectroscopists, so draw it the way NMR spectra are shown:
+- **Chemical shift decreases to the right** (`ax.invert_xaxis()`, or set the x-limits high → low) on every
+  panel that has a ppm axis, close-ups included.
+- **Linear intensity on the main Data-and-Fit panel** — no log or symlog axis there. Handle a large dynamic
+  range with close-up panels of the fitted regions and with the normalised-residual panel instead.
+- **Draw the model only where it was evaluated.** When only selected windows or regions were fitted, plot the
+  model (and the residual) as `NaN` outside them so no line is drawn across unfitted parts of the spectrum,
+  and shade the fitted windows. This applies to the plot only: `fit.npy` keeps its usual full-length contract.
+- Data in a dark colour, the summed model in a contrasting colour, components as thin lines; label the x-axis
+  "Chemical shift (ppm)" (or the nucleus, e.g. "¹H chemical shift (ppm)").
+
 Emit `FIT_RESULTS_JSON:` with `fit_quality` containing **`peak_region_r2`** (the
 gate metric) and the global `r_squared`, plus per-peak δ (ppm) and width
 (ppm + Hz), the lineshape/model used, and — for quadrupolar fits — C_Q, η_Q,
