@@ -229,7 +229,10 @@ several distinct chemical shifts → `fit_multipeak_voigt`; a single *asymmetric
 quadrupolar* powder line with sharp horns → `fit_quad_ct`; a *broad, disordered*
 quadrupolar line (washed-out horns) → `fit_quad_czjzek` (do NOT mimic a
 quadrupolar lineshape with a stack of Voigts). For any low-SNR spectrum, gate the
-result with `assess_detection` before reporting (see Planning Step 1).
+result with `assess_detection` before reporting (see Planning Step 1). For amounts
+(concentrations, mole fractions, purity), `integrate_regions`, `fit_reference_mixture`
+(overlapped mixtures with measured pure-component spectra) and `qnmr_amounts`
+(integrals → amounts via nucleus counts) are available — see their parameter docs.
 
 **Let the residual drive escalation — don't stop at a single component while
 structure remains.** After any fit, inspect the residual *within the peak
