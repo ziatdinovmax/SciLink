@@ -185,8 +185,12 @@ def _generate_inputs(
     required_observables: Optional[list] = None,
     potential_selection: Optional[Dict[str, Any]] = None,
     pseudopotential_overrides: Optional[Dict[str, str]] = None,
+    allow_phases: bool = False,
 ) -> Dict[str, Any]:
     """Generate inputs for ``scale``, returning a normalized result.
+
+    ``allow_phases`` lets the periodic-DFT agent answer with several chained
+    runs (relax -> property); pass it only when every phase will be run.
 
     Every branch returns a result dict carrying an ``input_files`` mapping
     (filename → contents), so downstream steps never guess engine
@@ -230,6 +234,7 @@ def _generate_inputs(
             structure_file=structure_file, request=request, software=software,
             required_observables=required_observables,
             pseudopotential_overrides=pseudopotential_overrides,
+            allow_phases=allow_phases,
         )
         # PeriodicDFTAgent already returns input_files as {filename: contents}.
         if result.get("status") == "success":
@@ -825,6 +830,7 @@ def _run_workflow_once(
             staged=staged, required_observables=required_observables,
             potential_selection=potential_selection,
             pseudopotential_overrides=pseudopotential_overrides,
+            allow_phases=True,     # the campaign runs every phase
         )
     except Exception as e:
         result["final_status"] = "failed_input_generation"
@@ -896,7 +902,7 @@ def _run_workflow_once(
     # Skipped for named (deterministic, expert-defined) backends and when
     # the caller opts out.
     if validate and method == "llm":
-        input_files = _collect_input_files(gen_result)
+        input_files = _validation_files(gen_result)
         if input_files:
             from .critics import InputValidator
             validator = InputValidator(
@@ -1263,7 +1269,8 @@ def _collect_phases(
         }]
 
     phases = []
-    for spec in phases_spec:
+    names = [str(s.get("name", "run")) for s in phases_spec]
+    for i, spec in enumerate(phases_spec):
         entry = spec.get("entry_file") or ""
         cmd = _fill_script(run_command_template, entry, spec.get("name", "run"))
         phases.append(Phase(
@@ -1272,6 +1279,10 @@ def _collect_phases(
             run_command=cmd,
             run_dir=str(run_dir),
             entry_file=entry or "",
+            carry=dict(spec.get("carry") or {}),
+            keep_outputs=list(spec.get("keep_outputs") or []),
+            step=(f"step {i + 1} of {len(names)} ({' -> '.join(names)})"
+                  if len(names) > 1 else ""),
         ))
     return phases
 
@@ -1328,6 +1339,8 @@ def _collect_stages(
                 spec.get("run_command") or run_command_template, entry, name),
             run_dir=str(rdir),
             entry_file=entry or "",
+            carry=dict(spec.get("carry") or {}),
+            keep_outputs=list(spec.get("keep_outputs") or []),
         )
 
     stages = []
@@ -1354,6 +1367,27 @@ def _collect_stages(
                 name=name, parallel=False, phases=[_phase(spec, run_dir)],
             ))
     return stages
+
+
+def _validation_files(gen_result: Dict[str, Any]) -> Dict[str, str]:
+    """The files the pre-run validator reviews: the run's ``input_files`` plus,
+    for a multi-phase run, every later phase's files that differ from them,
+    named ``<phase>/<file>`` (DFT phases reuse filenames such as INCAR, so a
+    later deck cannot share the first deck's names). Files identical to the
+    first deck's are not repeated, so engines whose ``input_files`` already
+    hold every phase (molecular QC) are unchanged."""
+    files = _collect_input_files(gen_result)
+    phases = gen_result.get("phases") or []
+    for ph in phases[1:]:
+        for name, content in (ph.get("input_files") or {}).items():
+            if isinstance(content, str) and files.get(name) != content:
+                key = name if name not in files else f"{ph.get('name', 'phase')}/{name}"
+                n = 2
+                while key in files and files[key] != content:
+                    key = f"{ph.get('name', 'phase')}_{n}/{name}"
+                    n += 1
+                files[key] = content
+    return files
 
 
 def _collect_input_files(gen_result: Dict[str, Any]) -> Dict[str, str]:

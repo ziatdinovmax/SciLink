@@ -7,6 +7,12 @@ outputs:
 # coordinates, so the LLM never transcribes positions and the file is guaranteed.
 structure_file: POSCAR
 structure_format: vasp
+# Multi-step runs: a relaxation writes its final geometry to CONTCAR. Declaring it
+# lets the agent split a calculation into phases (relax -> frequencies / elastic
+# constants); the pipeline copies CONTCAR into the next phase's POSCAR. A phase's
+# main outputs are kept per phase (phase_logs/), since phases share a run folder.
+final_structure_file: CONTCAR
+phase_outputs: [OUTCAR, OSZICAR]
 # Pseudopotentials are an agent choice grounded in the local library (#786): the
 # agent picks a variant per element (Materials Project default unless it states a
 # reason), and prepare_pseudopotentials.sh assembles POTCAR from $VASP_PP_PATH on
@@ -91,6 +97,31 @@ emit POTCAR or POTCAR.spec yourself — they are written from your choice.
 3. Does it contain magnetic elements (Ni, Fe, Co, Mn, Cr)?
 4. Does it contain hydrogen (requires adequate ENCUT)?
 5. Is it a relaxation, single-point, NEB, or MD calculation?
+
+**Multi-step calculations (phases):** One VASP run has one IBRION, so it
+cannot relax a structure and then compute a property that needs the relaxed
+geometry. When the request needs that, return `phases` instead of a single
+deck: first a relaxation, then the property run on its result. Typical cases:
+- Vibrational frequencies (e.g. an adsorbate stretch): relax (IBRION = 2),
+  then finite differences (IBRION = 5, NFREE = 2, POTIM = 0.015). IBRION = 5
+  displaces only atoms free to move: the structure's selective-dynamics flags
+  (e.g. frozen bottom layers) carry through CONTCAR, so the cost scales with
+  the number of free atoms.
+- Elastic constants / bulk modulus: relax the cell (ISIF = 3), then the strain
+  run (IBRION = 6, ISIF = 3) on the relaxed cell; residual stress biases the
+  elastic tensor.
+Chains longer than two are fine when each step needs the one before, e.g.
+relax -> self-consistent run (LCHARG = .TRUE.) -> band structure (ICHARG = 11
+reads that charge density; phases share one folder, so CHGCAR and WAVECAR stay
+available to later phases). VASP reads a WAVECAR it finds: set ISTART = 0 in a
+phase whose k-mesh or ENCUT differs from the run that wrote it (the band
+structure phase), or LWAVE = .FALSE. in the run before it. Every phase after the first starts from the
+previous phase's final geometry automatically (CONTCAR -> POSCAR): do not write
+a POSCAR for any of them. Each phase is otherwise a
+complete deck (INCAR, KPOINTS) with settings consistent with the first (same
+functional, ENCUT, smearing, spin). Use a single deck whenever one run can
+answer the request (a lattice constant from ISIF = 3, a relaxed geometry, a
+static band gap, a work function from a relaxation that writes LVHAR).
 
 **Smearing:** The choice of ISMEAR is dictated primarily by the
 system type, NOT by whether the calculation is static or a

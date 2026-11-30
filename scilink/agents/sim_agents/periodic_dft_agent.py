@@ -155,7 +155,8 @@ class PeriodicDFTAgent:
                       native_structure_file: Optional[str] = None,
                       required_observables: Optional[list] = None,
                       pseudo_block: str = "",
-                      order_block: str = "") -> str:
+                      order_block: str = "",
+                      final_structure_file: Optional[str] = None) -> str:
         """
         Build the full prompt, injecting skill content if available.
 
@@ -178,6 +179,11 @@ class PeriodicDFTAgent:
         skill_sections : dict, optional
             Parsed skill sections from ``load_skill()``. Each present
             section is prepended as its own labelled block.
+        final_structure_file : str, optional
+            Where the engine writes a run's final geometry (skill frontmatter
+            ``final_structure_file``). When it and ``native_structure_file``
+            are both declared, the prompt offers a multi-phase answer: later
+            phases start from the previous phase's final geometry.
         """
         skill_parts = []
         if skill_sections:
@@ -225,6 +231,33 @@ class PeriodicDFTAgent:
             f"expects (e.g. INCAR + KPOINTS for VASP, qe.in for QE, "
             f"<name>.abi for ABINIT). Filenames are case-sensitive."
         )
+        if native_structure_file and final_structure_file:
+            base += (
+                f"\n\n**Several runs:** if one {software.upper()} run cannot "
+                f"answer the request (see the skill's guidance on phases), return "
+                f"`phases` INSTEAD of `input_files`:\n"
+                f"```json\n"
+                f"{{\n"
+                f'  "phases": [\n'
+                f'    {{"name": "<short name>", "input_files": {{"<filename>": "<content>", ...}}}},\n'
+                f"    ...\n"
+                f"  ],\n"
+                f'  "notes": "..."\n'
+                f"}}\n"
+                f"```\n"
+                f"The phases run in order in one folder. Each phase after the "
+                f"first starts from the previous phase's final structure "
+                f"(`{final_structure_file}` becomes its `{native_structure_file}`), "
+                f"so write `{native_structure_file}` for none of them. Use a "
+                f"single deck whenever one run is enough."
+            )
+        elif native_structure_file:
+            base += (
+                f"\n\n**One run:** this request is run as a single deck. Return "
+                f"`input_files` only, never `phases`, even where the guidance "
+                f"describes a multi-step calculation; compute the requested "
+                f"quantity in one run as well as one run allows."
+            )
         if native_structure_file:
             base += (
                 f"\n\nThe structure/coordinate file (`{native_structure_file}`) is "
@@ -267,6 +300,15 @@ class PeriodicDFTAgent:
                 pass
 
         raise ValueError(f"Could not parse JSON from LLM response: {text[:200]}...")
+
+    @staticmethod
+    def _phase_spec(skill_state) -> tuple:
+        """(final_structure_file, phase_outputs) from the skill frontmatter.
+        An engine can chain phases only when it declares where a run writes its
+        final geometry; ``phase_outputs`` are the files kept per phase."""
+        meta = ((skill_state or {}).get("skill_sections") or {}).get("meta") or {}
+        outputs = meta.get("phase_outputs") or []
+        return meta.get("final_structure_file"), list(outputs) if isinstance(outputs, list) else []
 
     @staticmethod
     def _native_structure_spec(skill_state) -> tuple:
@@ -476,7 +518,8 @@ class PeriodicDFTAgent:
                         software: str = "vasp",
                         skill: Optional[str] = None,
                         required_observables: Optional[list] = None,
-                        pseudopotential_overrides: Optional[dict] = None) -> dict:
+                        pseudopotential_overrides: Optional[dict] = None,
+                        allow_phases: bool = False) -> dict:
         """
         Generate input files for a periodic-DFT calculation.
 
@@ -506,6 +549,11 @@ class PeriodicDFTAgent:
             the skill default (e.g. a project's ``VASPConfig.potcar_map``).
             Used only when the engine skill declares a ``pseudopotentials:``
             block.
+        allow_phases : bool
+            Offer a multi-phase answer (relax, then a property on the relaxed
+            geometry) when the engine skill can chain runs. Only a caller that
+            runs every phase (the workflow's campaign) should pass True; others
+            get a single deck, so no phase is silently dropped.
 
         Returns
         -------
@@ -545,6 +593,8 @@ class PeriodicDFTAgent:
             required_observables=required_observables,
             pseudo_block=self._pseudo_prompt_block(pseudo_ctx),
             order_block=self._atom_order_block(structure_file, skill_state),
+            final_structure_file=(self._phase_spec(skill_state)[0]
+                                  if allow_phases else None),
         )
 
         try:
@@ -572,6 +622,13 @@ class PeriodicDFTAgent:
             if legacy_files:
                 result["input_files"] = legacy_files
 
+        # Multi-phase answer: the first phase becomes `input_files` (so every
+        # single-deck consumer sees a normal deck); later phases are finished
+        # after the first one below.
+        later_phases, phase_error = self._split_phases(result, skill_state, allow_phases)
+        if phase_error:
+            return {"status": "error", "message": phase_error, "raw_result": result}
+
         if not isinstance(result.get("input_files"), dict):
             return {
                 "status": "error",
@@ -587,41 +644,9 @@ class PeriodicDFTAgent:
         # engine or imports a bundle by path — an engine with no such
         # tools simply skips this advisory pass. See CLAUDE.md
         # "Engine-neutral contracts" and the skill-bundle callables pattern.
-        try:
-            from ...skills._shared._registry import get_tool_function
-            try:
-                checker = get_tool_function(
-                    "check_input_syntax", active_skills=[software]
-                )
-            except LookupError:
-                checker = None
-            if checker is not None:
-                issues = checker(input_files=result["input_files"])
-                if issues:
-                    applied: list = []
-                    try:
-                        fixer = get_tool_function(
-                            "apply_input_syntax_fixes", active_skills=[software]
-                        )
-                    except LookupError:
-                        fixer = None
-                    if fixer is not None:
-                        fixed_files, applied = fixer(
-                            input_files=result["input_files"], issues=issues
-                        )
-                        result["input_files"] = fixed_files
-                        for a in applied:
-                            self.logger.info(
-                                "pre-submit syntax fix: %s → %s",
-                                a.get("renamed_from"), a.get("renamed_to"),
-                            )
-                    result["syntax_check"] = {
-                        "issues": issues,
-                        "applied_fixes": applied,
-                    }
-        except Exception as exc:
-            # Syntax check is advisory — never block generation on it.
-            self.logger.warning("input syntax check failed: %s", exc)
+        result["input_files"], check = self._syntax_pass(result["input_files"], software)
+        if check is not None:
+            result["syntax_check"] = check
 
         # Deterministic engine-native coordinate file (exact coordinates).
         self._inject_native_structure(result, structure_file, skill_state)
@@ -631,9 +656,102 @@ class PeriodicDFTAgent:
             agent_choice=result.pop("pseudopotentials", None),
             overrides=pseudopotential_overrides)
 
+        if later_phases:
+            self._finish_phases(result, later_phases, skill_state, software)
+
         result["status"] = "success"
         result["software"] = software
         return result
+
+    def _syntax_pass(self, files: dict, software: str) -> tuple:
+        """Run the engine skill's advisory syntax checker / fixer on one deck.
+        Returns ``(files, record)``; ``record`` is None when there was nothing
+        to report. Never raises: the check must not block generation."""
+        try:
+            from ...skills._shared._registry import get_tool_function
+            try:
+                checker = get_tool_function("check_input_syntax", active_skills=[software])
+            except LookupError:
+                return files, None
+            issues = checker(input_files=files)
+            if not issues:
+                return files, None
+            applied: list = []
+            try:
+                fixer = get_tool_function("apply_input_syntax_fixes", active_skills=[software])
+            except LookupError:
+                fixer = None
+            if fixer is not None:
+                files, applied = fixer(input_files=files, issues=issues)
+                for a in applied:
+                    self.logger.info("pre-submit syntax fix: %s → %s",
+                                     a.get("renamed_from"), a.get("renamed_to"))
+            return files, {"issues": issues, "applied_fixes": applied}
+        except Exception as exc:
+            self.logger.warning("input syntax check failed: %s", exc)
+            return files, None
+
+    def _split_phases(self, result: dict, skill_state, allow_phases: bool = True) -> tuple:
+        """Normalize a ``phases`` answer. Returns ``(later_phases, error)``: the
+        first phase's files move to ``result["input_files"]``; the later phases
+        (``[{name, input_files}]``) are returned to be finished after the first.
+        A one-phase answer is just a single deck."""
+        phases = result.pop("phases", None)
+        if phases is None:
+            return [], None
+        if not isinstance(phases, list) or not phases or not all(
+                isinstance(p, dict) and isinstance(p.get("input_files"), dict) for p in phases):
+            return [], "LLM 'phases' must be a non-empty list of {name, input_files}"
+        final_file, _ = self._phase_spec(skill_state)
+        native_file, _ = self._native_structure_spec(skill_state)
+        if len(phases) > 1 and not allow_phases:
+            return [], ("several runs (phases) were returned, but this caller runs "
+                        "a single deck")
+        if len(phases) > 1 and not (final_file and native_file):
+            return [], ("the engine skill declares no final_structure_file, so its "
+                        "runs cannot be chained into phases")
+        if "input_files" in result:
+            self.logger.warning("reply had both 'phases' and 'input_files'; using 'phases'")
+        result["input_files"] = dict(phases[0]["input_files"])
+        if len(phases) == 1:
+            return [], None
+        result["phase_names"] = [str(p.get("name") or f"phase_{i + 1}")
+                                 for i, p in enumerate(phases)]
+        return [{"name": result["phase_names"][i], "input_files": dict(p["input_files"])}
+                for i, p in enumerate(phases) if i > 0], None
+
+    def _finish_phases(self, result: dict, later: list, skill_state, software: str) -> None:
+        """Build ``result["phases"]`` once the first deck is complete. Every
+        later phase gets the syntax pass and the first deck's generated support
+        files (pseudopotential spec + prep script), never its own structure
+        file, and carries the previous phase's final structure into it."""
+        native_file, _ = self._native_structure_spec(skill_state)
+        final_file, keep = self._phase_spec(skill_state)
+        first = result["input_files"]
+        support = {}
+        pseudo = (((skill_state or {}).get("skill_sections") or {}).get("meta") or {}
+                  ).get("pseudopotentials") or {}
+        for key in ("spec_file", "prep_script"):
+            name = pseudo.get(key)
+            if name and name in first:
+                support[name] = first[name]
+        phases = [{"name": result["phase_names"][0], "input_files": dict(first),
+                   "keep_outputs": keep}]
+        checks = []
+        for ph in later:
+            files = {k: v for k, v in ph["input_files"].items()
+                     if k not in (native_file, "POTCAR")}
+            files, check = self._syntax_pass(files, software)
+            if check is not None:
+                checks.append({"phase": ph["name"], **check})
+            files.update(support)
+            phases.append({"name": ph["name"], "input_files": files,
+                           "carry": {native_file: final_file}, "keep_outputs": keep})
+        result["phases"] = phases
+        if checks:
+            result.setdefault("syntax_check", {})["later_phases"] = checks
+        self.logger.info("Generated %d phases: %s", len(phases),
+                         " -> ".join(p["name"] for p in phases))
 
     def save_inputs(self, result: dict, output_dir: str = ".") -> dict:
         """

@@ -198,10 +198,24 @@ class ClusterExecutor(Executor):
                 continue
             if _stat.S_ISDIR(attr.st_mode):
                 continue
+            # Skip a file the job did not touch (same remote mtime and size as
+            # at its last download): its local copy then stays untouched too, so
+            # the campaign can tell a phase's own outputs from stale ones. A
+            # changed file is downloaded and gets a local (fresh) mtime, which
+            # the engines' log readers compare against the local clock.
+            stamp = (getattr(attr, "st_mtime", None), getattr(attr, "st_size", None))
+            seen = getattr(self, "_remote_stamps", None)
+            if seen is None:
+                seen = self._remote_stamps = {}
+            key = f"{remote_dir}/{name}"
+            if stamp[0] is not None and seen.get(key) == stamp and (local / name).is_file():
+                continue
             try:
-                self.conn.download(f"{remote_dir}/{name}", str(local / name))
+                self.conn.download(key, str(local / name))
             except Exception as exc:  # noqa: BLE001 — one bad file shouldn't abort
                 logger.warning("ClusterExecutor: could not download %s: %s", name, exc)
+                continue
+            seen[key] = stamp
 
     # ── submit / poll (the non-blocking seam) ─────────────────
 
