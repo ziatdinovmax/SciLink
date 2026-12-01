@@ -35,6 +35,7 @@ import logging
 import os
 import shutil
 import subprocess
+import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
@@ -585,6 +586,10 @@ def _phase_goal(ctx: "RefinementContext", phase: Phase) -> str:
     phase's place in a chained plan when it has one."""
     if not phase.step:
         return ctx.research_goal
+    m = re.match(r"step (\d+) of (\d+)", phase.step)
+    if m and m.group(1) == m.group(2):
+        return (f"{ctx.research_goal}\n\n[This run is {phase.step}, the LAST step: it "
+                f"must produce what the goal asks; earlier steps prepared its input.]")
     return (f"{ctx.research_goal}\n\n[This run is {phase.step}: judge it as that "
             f"step. Later steps compute what it does not; do not move their work "
             f"into this run.]")
@@ -1306,6 +1311,41 @@ def _carry_into(phase: Phase,
     return None
 
 
+def _propagate_fixes(prev: Phase, nxt: Phase, ctx: "RefinementContext") -> Optional[str]:
+    """Carry the critic's fixes to ``prev`` into ``nxt`` (all phases are generated
+    up front, so a fix to the relaxation would otherwise not reach the property
+    run). The engine skill's ``carry_phase_fixes`` hook decides what is shared;
+    without one the change is only reported. Returns a note, or None."""
+    ran = {}
+    for name in prev.input_files or {}:
+        p = Path(prev.run_dir) / name
+        if p.is_file():
+            ran[name] = p.read_text(encoding="utf-8", errors="replace")
+    changed = sorted(n for n in ran if ran[n] != (prev.input_files or {}).get(n))
+    if not changed:
+        return None
+    hook = None
+    if ctx.skill:
+        try:
+            from ...skills._shared._registry import get_tool_function
+            hook = get_tool_function("carry_phase_fixes", active_skills=[ctx.skill])
+        except Exception:
+            hook = None
+    if hook is None:
+        return (f"{prev.name} was changed during refinement ({', '.join(changed)}); "
+                f"{nxt.name} runs its generated deck")
+    try:
+        out = hook(generated=dict(prev.input_files or {}), ran=ran,
+                   next_inputs=dict(nxt.input_files or {}))
+    except Exception as e:
+        logger.warning("carry_phase_fixes failed for %s -> %s: %s", prev.name, nxt.name, e)
+        return f"{prev.name} was changed during refinement; carrying it to {nxt.name} failed: {e}"
+    nxt.input_files = dict(out.get("input_files") or nxt.input_files)
+    carried = out.get("carried") or []
+    return (f"{prev.name} -> {nxt.name}: carried {', '.join(carried)}" if carried
+            else f"{prev.name} was changed during refinement; nothing shared with {nxt.name}")
+
+
 def run_campaign(
     stages: List[Stage],
     executor: Executor,
@@ -1355,6 +1395,14 @@ def run_campaign(
     log_index: Dict[str, int] = {}
     # run folder -> file stamps taken just before its latest phase ran
     prev_before: Dict[str, Dict[str, Optional[tuple]]] = {}
+    prev_phase: Dict[str, Phase] = {}    # run folder -> its last sequential phase
+    # run folder -> {id(phase): the sequential phases after it in that folder}
+    seq = [p for st in runnable if not st.parallel and st.kind != "combine" for p in st.phases]
+    later_in_dir: Dict[str, Dict[int, List[Phase]]] = {}
+    for i, p in enumerate(seq):
+        later_in_dir.setdefault(p.run_dir, {})[id(p)] = [q for q in seq[i + 1:] if q.run_dir == p.run_dir]
+    phase_notes: List[str] = []
+    carry_failures: List[str] = []
     carry_sources = {src for st in runnable for p in st.phases
                      for src in (p.carry or {}).values()}
     # Baseline per folder, before anything runs: a carry phase with no earlier
@@ -1402,6 +1450,7 @@ def run_campaign(
                     why = _carry_into(ph, prev_before.get(ph.run_dir))
                     if why:
                         logger.warning("phase %s not run: %s", ph.name, why)
+                        carry_failures.append(f"{ph.name}: {why}")
                         rec = {"phase": ph.name, "status": "failed", "cycles": 0,
                                "verdict": None, "run_status": "not_run",
                                "failure_class": "carry", "error": why}
@@ -1412,6 +1461,15 @@ def run_campaign(
                 before = _file_stamps(ph.run_dir, carry_sources | set(ph.keep_outputs))
                 rec = _refine_phase(ph, executor, run_critic, policy, ctx)
                 prev_before[ph.run_dir] = before
+                prev_phase[ph.run_dir] = ph
+                # A critic fix to this phase reaches EVERY later phase in its folder
+                # (relax -> scf -> bands: the bands run too), each judged by the hook
+                # against what this phase was generated with.
+                if rec.get("status") == "success":
+                    for later in later_in_dir.get(ph.run_dir, {}).get(id(ph), []):
+                        note = _propagate_fixes(ph, later, ctx)
+                        if note:
+                            phase_notes.append(note)
                 if ph.run_dir in shared_dirs:
                     log_index[ph.run_dir] = log_index.get(ph.run_dir, 0) + 1
                     _keep_phase_log(ph, log_index[ph.run_dir], before=before)
@@ -1508,6 +1566,10 @@ def run_campaign(
         result["engine_failures"] = engine_failures
     if dry_run_record is not None:
         result["dry_run"] = dry_run_record
+    if carry_failures:     # a later phase that could not start says why
+        result["carry_failures"] = carry_failures
+    if phase_notes:
+        result["phase_notes"] = phase_notes
     return result
 
 

@@ -20,15 +20,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from scilink.agents.sim_agents import refinement
-from scilink.agents.sim_agents.periodic_dft_agent import PeriodicDFTAgent
-from scilink.agents.sim_agents.refinement import (
-    Executor, Phase, RefinementContext, Stage, policy_for, run_campaign,
-)
-
-pytest.importorskip("ase")
+pytest.importorskip("ase")          # before the sim_agents imports: skip, not error, without ase
 from ase.build import bulk  # noqa: E402
 from ase.io import write  # noqa: E402
+
+from scilink.agents.sim_agents import refinement  # noqa: E402
+from scilink.agents.sim_agents.periodic_dft_agent import PeriodicDFTAgent  # noqa: E402
+from scilink.agents.sim_agents.refinement import (  # noqa: E402
+    Executor, Phase, RefinementContext, Stage, policy_for, run_campaign,
+)
 
 
 RELAX = "IBRION = 2\nNSW = 80\nISIF = 3\nISMEAR = 0\n"
@@ -89,7 +89,8 @@ def test_relax_then_strain_becomes_two_phases(mgo, monkeypatch):
     # the first phase is the normal deck: exact POSCAR, pseudopotential files
     assert r["input_files"] == first["input_files"]
     assert "Mg" in first["input_files"]["POSCAR"] and "POTCAR.spec" in first["input_files"]
-    assert first.get("carry") is None and first["keep_outputs"] == ["OUTCAR", "OSZICAR"]
+    assert first.get("carry") is None
+    assert first["keep_outputs"] == ["OUTCAR", "OSZICAR", "vasprun.xml", "INCAR", "KPOINTS", "POSCAR", "CONTCAR"]
     # the later phase: its own INCAR, the shared support files, no POSCAR of its own
     assert second["name"] == "elastic" and second["input_files"]["INCAR"] == STRAIN
     assert "POSCAR" not in second["input_files"]
@@ -412,6 +413,163 @@ def test_a_carry_phase_first_in_its_folder_refuses_a_leftover(tmp_path):
     out = run_campaign([Stage(name="run", phases=[ph])], ex, Critic([GOOD]),
                        policy_for("autonomous"), ctx)
     assert ex.runs == [] and out["phases"][-1]["failure_class"] == "carry"
+
+
+# ── Maxim's review (#850) ────────────────────────────────────────────────
+
+def test_an_input_only_run_leaves_every_phase_deck_on_disk(tmp_path):
+    from scilink.agents.sim_agents.simulation_pipeline import _phase_run_note, _save_phase_decks
+    gen = {"input_files": {"INCAR": RELAX}, "phases": [
+        {"name": "relax", "input_files": {"INCAR": RELAX, "KPOINTS": KP}},
+        {"name": "elastic", "input_files": {"INCAR": STRAIN, "KPOINTS": KP}, "carry": {"POSCAR": "CONTCAR"}}]}
+    _save_phase_decks(gen, str(tmp_path))
+    assert (tmp_path / "phase_decks/01_relax/INCAR").read_text() == RELAX
+    assert (tmp_path / "phase_decks/02_elastic/INCAR").read_text() == STRAIN
+    note = _phase_run_note(gen)
+    assert "2 runs that must run in order" in note and "02_elastic (first copy the previous run's CONTCAR -> POSCAR)" in note
+    assert _phase_run_note({"input_files": {"INCAR": RELAX}}) is None
+
+
+def test_single_deck_prompts_leave_out_the_phases_guidance(mgo, monkeypatch):
+    a = _agent({"input_files": {"INCAR": RELAX, "KPOINTS": KP}}, monkeypatch)
+    a.generate_inputs(mgo, "bulk modulus", software="vasp")
+    single = a.model.prompts[-1]
+    a.generate_inputs(mgo, "bulk modulus", software="vasp", allow_phases=True)
+    multi = a.model.prompts[-1]
+    assert "Multi-step calculations (phases)" not in single and "<!--" not in single
+    assert "Multi-step calculations (phases)" in multi and "<!--" not in multi
+
+
+def test_empty_phases_beside_a_deck_is_a_deck(mgo, monkeypatch):
+    r = _agent({"input_files": {"INCAR": RELAX, "KPOINTS": KP}, "phases": []}, monkeypatch).generate_inputs(
+        mgo, "x", software="vasp", allow_phases=True)
+    assert r["status"] == "success" and "phases" not in r
+    bad = _agent({"phases": [{"name": "relax"}]}, monkeypatch).generate_inputs(mgo, "x", software="vasp",
+                                                                               allow_phases=True)
+    assert bad["status"] == "error" and bad["raw_result"]["phases"] == [{"name": "relax"}]
+
+
+def test_the_last_step_is_told_to_answer_the_goal():
+    ctx = RefinementContext(research_goal="bulk modulus", skill=None, domain=None)
+    first = refinement._phase_goal(ctx, Phase("relax", {}, "x", "/r", step="step 1 of 2 (relax -> elastic)"))
+    last = refinement._phase_goal(ctx, Phase("elastic", {}, "x", "/r", step="step 2 of 2 (relax -> elastic)"))
+    assert "Later steps compute" in first and "LAST step" in last and "Later steps" not in last
+
+
+def test_the_vasp_hook_carries_shared_tags_only():
+    from scilink.skills.periodic_dft.vasp.vasp_phases import carry_phase_fixes
+    gen = {"INCAR": "ENCUT = 400\nIBRION = 2\nISIF = 3\nISMEAR = 0\n", "KPOINTS": KP}
+    ran = {"INCAR": "ENCUT = 520\nIBRION = 1\nISIF = 3\nISMEAR = 0\nPREC = Accurate\n", "KPOINTS": KP + "#\n"}
+    nxt = {"INCAR": "ENCUT = 400\nIBRION = 6\nISIF = 3\nISMEAR = 0\n", "KPOINTS": KP}
+    out = carry_phase_fixes(generated=gen, ran=ran, next_inputs=nxt)
+    inc = out["input_files"]["INCAR"]
+    assert "ENCUT = 520" in inc and "PREC = Accurate" in inc and "IBRION = 6" in inc and "ENCUT = 400" not in inc
+    assert out["input_files"]["KPOINTS"] == KP + "#\n"                    # began identical: kept identical
+    assert any("IBRION" in k for k in out["kept"])
+
+
+def test_a_critic_fix_to_the_relax_reaches_the_property_phase(tmp_path):
+    fix = {"verdict": "needs_fixes", "run_status": "failed",
+           "suggested_fixes": {"INCAR": RELAX.replace("ISMEAR = 0", "ISMEAR = 0\nENCUT = 520")}}
+    ex = FakeVasp()
+    run = str(tmp_path / "run")
+    relax = Phase(name="relax", input_files={"INCAR": RELAX + "ENCUT = 400\n", "POSCAR": "original\n"},
+                  run_command="vasp_std", run_dir=run)
+    strain = Phase(name="elastic", input_files={"INCAR": STRAIN + "ENCUT = 400\n"}, run_command="vasp_std",
+                   run_dir=run, carry={"POSCAR": "CONTCAR"})
+    ctx = RefinementContext(research_goal="bulk modulus", skill="vasp", domain="periodic_dft", max_cycles=3)
+    out = run_campaign([Stage(name="run", phases=[relax, strain])], ex, Critic([fix, GOOD, GOOD]),
+                       policy_for("autonomous"), ctx)
+    assert "ENCUT = 520" in ex.runs[-1]["INCAR"] and "IBRION = 6" in ex.runs[-1]["INCAR"]
+    assert any("ENCUT 400 -> 520" in n for n in out["phase_notes"])
+
+
+def test_a_carry_failure_is_reported_on_the_result(tmp_path):
+    out, _, _, _ = _campaign(tmp_path, FakeVasp(write_contcar=False))
+    assert out["carry_failures"] and "CONTCAR" in out["carry_failures"][0]
+
+
+def test_a_leftover_in_a_reused_remote_folder_is_not_downloaded(tmp_path):
+    """Present before the job was submitted and unchanged after it: not this job's."""
+    from scilink.agents.sim_agents.cluster_executor import ClusterExecutor
+    import stat as st
+    remote = {"CONTCAR": (1_600_000_000, 9)}
+    downloads = []
+
+    class Conn:
+        def listdir(self, d):
+            return [SimpleNamespace(filename=n, st_mode=st.S_IFREG | 0o644, st_mtime=m, st_size=z)
+                    for n, (m, z) in remote.items()]
+
+        def download(self, r, local):
+            downloads.append(r)
+            Path(local).write_text("x\n")
+    ex = ClusterExecutor.__new__(ClusterExecutor)
+    ex.conn = Conn()
+    ex._presubmit = {"/remote/run": {"CONTCAR": (1_600_000_000, 9)}}       # what submit() saw
+    ex._download_outputs("/remote/run", tmp_path)
+    assert downloads == [] and not (tmp_path / "CONTCAR").exists()
+    remote["CONTCAR"] = (1_600_000_900, 11)                                 # the job did write it
+    ex._download_outputs("/remote/run", tmp_path)
+    assert downloads == ["/remote/run/CONTCAR"]
+
+
+
+def test_a_fix_to_the_relax_reaches_every_later_phase(tmp_path):
+    """relax -> scf -> bands: ENCUT 400 -> 520 on the relax reaches the bands run
+    too (it reads the scf charge density built at 520)."""
+    fix = {"verdict": "needs_fixes", "run_status": "failed",
+           "suggested_fixes": {"INCAR": RELAX + "ENCUT = 520\n"}}
+    ex = FakeVasp()
+    run = str(tmp_path / "run")
+    mk = lambda n, inc, **kw: Phase(name=n, input_files={"INCAR": inc + "ENCUT = 400\n", **kw.pop("files", {})},
+                                    run_command="vasp_std", run_dir=run, **kw)
+    phases = [mk("relax", RELAX, files={"POSCAR": "original\n"}),
+              mk("scf", SCF, carry={"POSCAR": "CONTCAR"}),
+              mk("bands", BANDS, carry={"POSCAR": "CONTCAR"})]
+    ctx = RefinementContext(research_goal="bands", skill="vasp", domain="periodic_dft", max_cycles=3)
+    run_campaign([Stage(name="run", phases=phases)], ex, Critic([fix, GOOD, GOOD, GOOD]),
+                 policy_for("autonomous"), ctx)
+    assert "ENCUT = 520" in ex.runs[-2]["INCAR"] and "ENCUT = 520" in ex.runs[-1]["INCAR"]
+    assert "ICHARG = 11" in ex.runs[-1]["INCAR"]
+
+
+def test_a_later_phase_keeps_its_own_deliberate_value():
+    from scilink.skills.periodic_dft.vasp.vasp_phases import carry_phase_fixes
+    gen = {"INCAR": "EDIFF = 1E-5\nENCUT = 400\n"}
+    ran = {"INCAR": "EDIFF = 1E-6\nENCUT = 520\n"}
+    nxt = {"INCAR": "EDIFF = 1E-8\nENCUT = 400\nIBRION = 5\n"}     # frequency run: tighter on purpose
+    out = carry_phase_fixes(generated=gen, ran=ran, next_inputs=nxt)
+    inc = out["input_files"]["INCAR"]
+    assert "EDIFF = 1E-8" in inc and "ENCUT = 520" in inc
+    assert any("EDIFF (the next phase's own value)" in k for k in out["kept"])
+
+
+def test_semicolon_lines_keep_their_other_tags():
+    from scilink.skills.periodic_dft.vasp.vasp_phases import carry_phase_fixes
+    gen = {"INCAR": "ISMEAR = 0; SIGMA = 0.05\nENCUT = 400\n"}
+    ran = {"INCAR": "ISMEAR = 0; SIGMA = 0.02\nENCUT = 400\n"}
+    nxt = {"INCAR": "ISMEAR = 0; SIGMA = 0.05  # gaussian\nIBRION = 6\n"}
+    inc = carry_phase_fixes(generated=gen, ran=ran, next_inputs=nxt)["input_files"]["INCAR"]
+    assert inc.count("SIGMA") == 1 and "SIGMA = 0.02" in inc and "ISMEAR = 0" in inc and "# gaussian" in inc
+
+
+def test_a_retry_clears_the_previous_attempts_phase_decks(tmp_path):
+    from scilink.agents.sim_agents.simulation_pipeline import _save_phase_decks
+    three = {"phases": [{"name": n, "input_files": {"INCAR": n}} for n in ("relax", "scf", "bands")]}
+    _save_phase_decks(three, str(tmp_path))
+    assert (tmp_path / "phase_decks/03_bands").is_dir()
+    _save_phase_decks({"input_files": {"INCAR": "x"}}, str(tmp_path))         # retry: one deck
+    assert not (tmp_path / "phase_decks").exists()
+
+
+
+def test_a_bang_comment_before_a_hash_is_one_comment():
+    from scilink.skills.periodic_dft.vasp.vasp_phases import carry_phase_fixes
+    out = carry_phase_fixes(generated={"INCAR": "ENCUT = 400 ! cutoff # eV\n"},
+                            ran={"INCAR": "ENCUT = 520\n"},
+                            next_inputs={"INCAR": "ENCUT = 400\nIBRION = 6\n"})
+    assert "ENCUT = 520" in out["input_files"]["INCAR"]
 
 
 if __name__ == "__main__":

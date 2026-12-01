@@ -12,7 +12,7 @@ structure_format: vasp
 # constants); the pipeline copies CONTCAR into the next phase's POSCAR. A phase's
 # main outputs are kept per phase (phase_logs/), since phases share a run folder.
 final_structure_file: CONTCAR
-phase_outputs: [OUTCAR, OSZICAR]
+phase_outputs: [OUTCAR, OSZICAR, vasprun.xml, INCAR, KPOINTS, POSCAR, CONTCAR]
 # Pseudopotentials are an agent choice grounded in the local library (#786): the
 # agent picks a variant per element (Materials Project default unless it states a
 # reason), and prepare_pseudopotentials.sh assembles POTCAR from $VASP_PP_PATH on
@@ -21,6 +21,7 @@ pseudopotentials:
   library_env: VASP_PP_PATH
   spec_file: POTCAR.spec
   prep_script: prepare_pseudopotentials.sh
+  assembled_file: POTCAR
 detect:
   binaries: [vasp_std, vasp_gam, vasp_ncl, vasp]
   env_vars: [VASP_HOME, VASP_DIR]
@@ -98,6 +99,7 @@ emit POTCAR or POTCAR.spec yourself — they are written from your choice.
 4. Does it contain hydrogen (requires adequate ENCUT)?
 5. Is it a relaxation, single-point, NEB, or MD calculation?
 
+<!-- phases -->
 **Multi-step calculations (phases):** One VASP run has one IBRION, so it
 cannot relax a structure and then compute a property that needs the relaxed
 geometry. When the request needs that, return `phases` instead of a single
@@ -122,6 +124,7 @@ complete deck (INCAR, KPOINTS) with settings consistent with the first (same
 functional, ENCUT, smearing, spin). Use a single deck whenever one run can
 answer the request (a lattice constant from ISIF = 3, a relaxed geometry, a
 static band gap, a work function from a relaxation that writes LVHAR).
+<!-- /phases -->
 
 **Smearing:** The choice of ISMEAR is dictated primarily by the
 system type, NOT by whether the calculation is static or a

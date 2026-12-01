@@ -190,6 +190,14 @@ class PeriodicDFTAgent:
             for section_name in ("planning", "implementation", "validation"):
                 content = skill_sections.get(section_name)
                 if content:
+                    # Guidance a skill marks <!-- phases --> ... <!-- /phases -->
+                    # applies only when several runs are offered: a caller that
+                    # runs one deck must not be told to return phases.
+                    if native_structure_file and final_structure_file:
+                        content = re.sub(r"<!--\s*/?phases\s*-->\n?", "", content)
+                    else:
+                        content = re.sub(r"<!--\s*phases\s*-->.*?<!--\s*/phases\s*-->\n?",
+                                         "", content, flags=re.S)
                     skill_parts.append(
                         f"## {section_name.title()}\n{content}"
                     )
@@ -697,17 +705,20 @@ class PeriodicDFTAgent:
         (``[{name, input_files}]``) are returned to be finished after the first.
         A one-phase answer is just a single deck."""
         phases = result.pop("phases", None)
-        if phases is None:
-            return [], None
+        if phases is None or (phases == [] and isinstance(result.get("input_files"), dict)):
+            return [], None            # absent, or empty beside a complete deck
         if not isinstance(phases, list) or not phases or not all(
                 isinstance(p, dict) and isinstance(p.get("input_files"), dict) for p in phases):
+            result["phases"] = phases  # kept for raw_result
             return [], "LLM 'phases' must be a non-empty list of {name, input_files}"
         final_file, _ = self._phase_spec(skill_state)
         native_file, _ = self._native_structure_spec(skill_state)
         if len(phases) > 1 and not allow_phases:
+            result["phases"] = phases
             return [], ("several runs (phases) were returned, but this caller runs "
                         "a single deck")
         if len(phases) > 1 and not (final_file and native_file):
+            result["phases"] = phases
             return [], ("the engine skill declares no final_structure_file, so its "
                         "runs cannot be chained into phases")
         if "input_files" in result:
@@ -738,9 +749,10 @@ class PeriodicDFTAgent:
         phases = [{"name": result["phase_names"][0], "input_files": dict(first),
                    "keep_outputs": keep}]
         checks = []
+        assembled = pseudo.get("assembled_file")     # e.g. POTCAR: written on the host, never by the LLM
         for ph in later:
             files = {k: v for k, v in ph["input_files"].items()
-                     if k not in (native_file, "POTCAR")}
+                     if k != native_file and k != assembled}
             files, check = self._syntax_pass(files, software)
             if check is not None:
                 checks.append({"phase": ph["name"], **check})

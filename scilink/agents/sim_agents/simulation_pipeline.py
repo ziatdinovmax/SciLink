@@ -239,6 +239,7 @@ def _generate_inputs(
         # PeriodicDFTAgent already returns input_files as {filename: contents}.
         if result.get("status") == "success":
             agent.save_inputs(result, output_dir)
+            _save_phase_decks(result, output_dir)
         return result
 
     if scale == "molecular_qc":
@@ -1032,6 +1033,9 @@ def _run_workflow_once(
     # ── Step 4: supervised execution + refinement (only when an executor is
     # supplied; DFT's default executor=None stops here and runs externally) ──
     if executor is None:
+        note = _phase_run_note(gen_result)
+        if note:
+            result.setdefault("warnings", []).append(note)
         result["final_status"] = "success"
         return result
 
@@ -1090,6 +1094,12 @@ def _run_workflow_once(
     )
     result["refinement"] = refinement
     result["steps_completed"].append("refinement")
+    for why in refinement.get("carry_failures") or []:
+        result.setdefault("warnings", []).append(
+            f"A later phase did not run: {why}. Its result is missing; the earlier "
+            f"phase's outputs are in the run folder and phase_logs/.")
+    for note in refinement.get("phase_notes") or []:
+        result.setdefault("warnings", []).append(note)
     _record_pseudopotential_provenance(result, gen_result, output_dir, software)
     # Detection is wired; the automated reparameterization fix is not. When the
     # critic attributes a converged-but-wrong result to the force field, surface
@@ -1367,6 +1377,43 @@ def _collect_stages(
                 name=name, parallel=False, phases=[_phase(spec, run_dir)],
             ))
     return stages
+
+
+def _save_phase_decks(gen_result: Dict[str, Any], output_dir: str) -> None:
+    """Write every phase's deck to ``<output_dir>/phase_decks/NN_<name>/`` and
+    list them, in run order, as ``gen_result["phase_decks"]`` -- so a run that
+    stops after generation (no executor) leaves every deck on disk, not only the
+    first, for a person or a batch job to run in order."""
+    stale = Path(output_dir) / "phase_decks"      # a structure retry reuses output_dir
+    if stale.is_dir():
+        shutil.rmtree(stale, ignore_errors=True)
+    phases = gen_result.get("phases") or []
+    if len(phases) < 2:
+        return
+    listed = []
+    for i, ph in enumerate(phases, start=1):
+        name = Path(str(ph.get("name") or f"phase_{i}")).name
+        d = Path(output_dir) / "phase_decks" / f"{i:02d}_{name}"
+        d.mkdir(parents=True, exist_ok=True)
+        for fname, contents in (ph.get("input_files") or {}).items():
+            if isinstance(contents, str):
+                (d / Path(fname).name).write_text(contents, encoding="utf-8")
+        listed.append({"name": name, "dir": str(d), "carry": ph.get("carry") or {}})
+    gen_result["phase_decks"] = listed
+
+
+def _phase_run_note(gen_result: Dict[str, Any]) -> Optional[str]:
+    """How to run a multi-phase deck by hand (no executor ran it)."""
+    decks = gen_result.get("phase_decks") or []
+    if len(decks) < 2:
+        return None
+    steps = []
+    for d in decks:
+        carry = ", ".join(f"{src} -> {dst}" for dst, src in (d.get("carry") or {}).items())
+        steps.append(f"{Path(d['dir']).name}" + (f" (first copy the previous run's {carry})" if carry else ""))
+    return (f"This calculation is {len(decks)} runs that must run in order, in one folder: "
+            + "; ".join(steps) + ". Every deck is under phase_decks/; only the first is in "
+            "the run folder.")
 
 
 def _validation_files(gen_result: Dict[str, Any]) -> Dict[str, str]:
