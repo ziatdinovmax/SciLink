@@ -108,10 +108,12 @@ deck: first a relaxation, then the property run on its result. Typical cases:
   then finite differences (IBRION = 5, NFREE = 2, POTIM = 0.015). IBRION = 5
   displaces only atoms free to move: the structure's selective-dynamics flags
   (e.g. frozen bottom layers) carry through CONTCAR, so the cost scales with
-  the number of free atoms.
+  the number of free atoms. Leave NCORE, NPAR and KPAR out of this run (see
+  Parallelization).
 - Elastic constants / bulk modulus: relax the cell (ISIF = 3), then the strain
   run (IBRION = 6, ISIF = 3) on the relaxed cell; residual stress biases the
-  elastic tensor.
+  elastic tensor. Leave NCORE, NPAR and KPAR out of the strain run (see
+  Parallelization).
 Chains longer than two are fine when each step needs the one before, e.g.
 relax -> self-consistent run (LCHARG = .TRUE.) -> band structure (ICHARG = 11
 reads that charge density; phases share one folder, so CHGCAR and WAVECAR stay
@@ -213,6 +215,10 @@ wrong magnetic ground states, and unreliable forces.
 - KPAR = number of k-point groups (divide total cores by NCORE to
   estimate; must evenly divide the number of k-points)
 - Do not set both NCORE and NPAR (they are reciprocals)
+- Finite differences (IBRION = 5 or 6): leave out NCORE, NPAR and KPAR. The
+  displacements and strains can lower the symmetry, VASP then changes the
+  k-points mid-run, and with NCORE or NPAR set it stops ("requested a change of
+  the k-point set"). The message names NPAR, but NCORE sets it: remove NCORE.
 - For large systems (more than 200 atoms): consider LREAL = Auto
 - For small systems (fewer than 20 atoms): LREAL = .FALSE. is safer
 
@@ -365,7 +371,8 @@ syntax.
 - For molecules: k-points must be 1 1 1 (Gamma only).
 - NSW must be greater than 0 for relaxations, NSW = 0 for single-point calculations.
 - LCHARG and LAECHG must be .TRUE. if Bader analysis is requested.
-- NCORE and KPAR should be set for efficient parallelization.
+- NCORE and KPAR should be set for efficient parallelization, except with
+  IBRION = 5 or 6 (leave out NCORE, NPAR and KPAR).
 - Check for contradictory settings: for example ISMEAR = -5 with NSW > 0,
   or ISIF = 3 with a slab geometry.
 

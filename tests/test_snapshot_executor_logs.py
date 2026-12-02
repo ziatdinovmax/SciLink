@@ -59,7 +59,7 @@ def test_vasp_snapshot_hands_the_critic_the_engine_error(tmp_path):
     # its status stays "unknown" and the tail is what carries the explanation
     assert "run_stdout.log" in snap["files_found"]
     assert snap["convergence_status"] == "unknown"
-    assert not any(h.startswith("NELM") for h in snap["log_error_hints"])   # OUTCAR echo not read
+    assert not any("NELM" in h for h in snap["log_error_hints"])   # OUTCAR echo not read
 
 
 def test_known_vasp_patterns_still_match_in_executor_stdout(tmp_path):
@@ -100,7 +100,7 @@ def test_vasp_out_is_read_when_the_command_redirects_vasp(tmp_path):
     snap = vo.snapshot_run(str(tmp_path))
     hints = snap["log_error_hints"]
     assert any(h.startswith("ZBRENT") for h in hints) and any(h.startswith("VERY BAD NEWS") for h in hints)
-    assert not any(h.startswith("NELM") for h in hints)
+    assert not any("NELM" in h for h in hints)
     assert snap["convergence_status"] == "failed"
 
 
@@ -111,3 +111,23 @@ def test_non_ascii_tails_still_fit_the_prompt(tmp_path):
     assert all(len(json.dumps(t)) <= critics._EXECUTOR_TAIL_CHARS + 2
                for t in snap["executor_log_tails"].values())
     assert "stderr marker" in _prompt_view(snap)
+
+
+def test_nelm_hint_is_the_scf_failure_not_the_startup_warning(tmp_path):
+    log = tmp_path / "run_stdout.log"
+    # real line from a healthy VASP 6.4.3 start; it used to read as an SCF failure
+    log.write_text(" WARNING: random wavefunctions but no delay for mixing, default for NELMDL\n")
+    assert vo.snapshot_run(str(tmp_path))["log_error_hints"] == []
+    assert vo.snapshot_run(str(tmp_path))["convergence_status"] == "unknown"
+    log.write_text(   # real VASP 6.4.3 lines
+        "|     The electronic self-consistency was not achieved in the given           |\n"
+        "|     number of steps (NELM). The forces and other quantities evaluated       |\n")
+    snap = vo.snapshot_run(str(tmp_path))
+    assert any("NELM" in h for h in snap["log_error_hints"])
+    assert snap["convergence_status"] == "failed"
+
+
+def test_elastic_parallelization_rule_is_outside_the_phases_block():
+    md = (Path(vo.__file__).parent / "vasp.md").read_text()
+    single = md.split("<!-- phases -->")[0] + md.split("<!-- /phases -->")[1]
+    assert "leave out NCORE, NPAR and KPAR" in single

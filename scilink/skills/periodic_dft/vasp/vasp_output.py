@@ -27,7 +27,9 @@ logger = logging.getLogger(__name__)
 # or unparseable.
 _VASP_ERROR_HINTS = [
     ("ZBRENT", "ionic optimization stuck — try IBRION=1 or tighten POTIM"),
-    ("NELM", "electronic SCF failed to converge — increase NELM, tighten EDIFF, try ALGO=All"),
+    # "(NELM)" as in VASP's "... not achieved in the given number of steps (NELM)";
+    # bare NELM also matches the INCAR echo and the routine NELMDL start-up warning
+    ("(NELM)", "electronic SCF failed to converge — increase NELM, tighten EDIFF, try ALGO=All"),
     ("VERY BAD NEWS", "fatal numerical failure — usually indicates a bad starting geometry or symmetry mismatch"),
     ("Therefore set LREAL=.FALSE.", "real-space projection unstable — set LREAL=.FALSE."),
     ("internal error in subroutine SGRCON", "symmetry detection failure — try ISYM=0 or perturb the structure slightly"),
@@ -228,8 +230,7 @@ def snapshot_run(output_dir: str) -> Dict[str, Any]:
     # output as run_stdout.log / run_stderr.log; VASP prints its fatal errors
     # there, not in OUTCAR. Read both, plus the first older-style log (a run
     # command may redirect VASP into vasp.out itself, leaving run_stdout.log
-    # empty). OUTCAR is the last resort only: its INCAR echo ("NELM = 60")
-    # matches the NELM pattern in every run.
+    # empty). OUTCAR is the last resort only.
     logs = [t for t in (_read_first_existing(out_dir / n)
                         for n in ("run_stdout.log", "run_stderr.log")) if t and t.strip()]
     legacy = _read_first_existing(
