@@ -206,6 +206,7 @@ def snapshot_run(output_dir: str) -> Dict[str, Any]:
     }
 
     candidates = ["vasprun.xml", "OUTCAR", "OSZICAR", "CONTCAR",
+                  "run_stdout.log", "run_stderr.log",
                   "vasp.out", "stdout", "stdout.log", "stderr",
                   "stderr.log"]
     for name in candidates:
@@ -223,14 +224,24 @@ def snapshot_run(output_dir: str) -> Dict[str, Any]:
             elif converged is False:
                 summary["convergence_status"] = "not_converged"
 
-    log_text = _read_first_existing(
+    # SciLink's executors (LocalExecutor, ClusterExecutor) capture the engine's
+    # output as run_stdout.log / run_stderr.log; VASP prints its fatal errors
+    # there, not in OUTCAR. Read both, plus the first older-style log (a run
+    # command may redirect VASP into vasp.out itself, leaving run_stdout.log
+    # empty). OUTCAR is the last resort only: its INCAR echo ("NELM = 60")
+    # matches the NELM pattern in every run.
+    logs = [t for t in (_read_first_existing(out_dir / n)
+                        for n in ("run_stdout.log", "run_stderr.log")) if t and t.strip()]
+    legacy = _read_first_existing(
         out_dir / "vasp.out",
         out_dir / "stdout",
         out_dir / "stdout.log",
         out_dir / "stderr",
         out_dir / "stderr.log",
-        out_dir / "OUTCAR",
     )
+    if legacy:
+        logs.append(legacy)
+    log_text = "\n".join(logs) or _read_first_existing(out_dir / "OUTCAR")
     if log_text:
         summary["log_error_hints"] = _classify_log_errors(log_text)
         if summary["convergence_status"] == "unknown" and summary["log_error_hints"]:
