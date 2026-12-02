@@ -55,10 +55,10 @@ def test_vasp_snapshot_hands_the_critic_the_engine_error(tmp_path):
     assert all(len(t) <= critics._EXECUTOR_TAIL_CHARS for t in tails.values())
     view = _prompt_view(snap)
     assert "remove the tag NPAR" in view and "prterun detected" in view
-    # the VASP parser lists the executor logs; this error matches no pattern, so
-    # its status stays "unknown" and the tail is what carries the explanation
+    # this error matches no hint pattern: the fatal box marks it failed, and the
+    # tail is what carries the explanation
     assert "run_stdout.log" in snap["files_found"]
-    assert snap["convergence_status"] == "unknown"
+    assert snap["convergence_status"] == "failed"
     assert not any("NELM" in h for h in snap["log_error_hints"])   # OUTCAR echo not read
 
 
@@ -130,4 +130,6 @@ def test_nelm_hint_is_the_scf_failure_not_the_startup_warning(tmp_path):
 def test_elastic_parallelization_rule_is_outside_the_phases_block():
     md = (Path(vo.__file__).parent / "vasp.md").read_text()
     single = md.split("<!-- phases -->")[0] + md.split("<!-- /phases -->")[1]
-    assert "leave out NCORE, NPAR and KPAR" in single
+    assert "leave out NCORE and NPAR; KPAR is fine" in single
+    assert "can stop, with symmetry on" in single
+    assert "NCORE, NPAR and KPAR" not in md

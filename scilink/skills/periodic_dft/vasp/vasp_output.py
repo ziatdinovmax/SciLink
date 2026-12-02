@@ -14,6 +14,7 @@ result to the LLM uniformly.
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -29,7 +30,7 @@ _VASP_ERROR_HINTS = [
     ("ZBRENT", "ionic optimization stuck — try IBRION=1 or tighten POTIM"),
     # "(NELM)" as in VASP's "... not achieved in the given number of steps (NELM)";
     # bare NELM also matches the INCAR echo and the routine NELMDL start-up warning
-    ("(NELM)", "electronic SCF failed to converge — increase NELM, tighten EDIFF, try ALGO=All"),
+    ("(NELM)", "electronic SCF failed to converge — increase NELM, try ALGO=All or a better starting point"),
     ("VERY BAD NEWS", "fatal numerical failure — usually indicates a bad starting geometry or symmetry mismatch"),
     ("Therefore set LREAL=.FALSE.", "real-space projection unstable — set LREAL=.FALSE."),
     ("internal error in subroutine SGRCON", "symmetry detection failure — try ISYM=0 or perturb the structure slightly"),
@@ -87,6 +88,139 @@ def _read_first_existing(*paths: Path, max_chars: int = 80_000) -> Optional[str]
     return None
 
 
+_FATAL_STOP = "I REFUSE TO CONTINUE"
+_IONIC_DONE = "reached required accuracy"
+
+
+def _file_contains(path: Path, needle: str) -> bool:
+    """Whether a (possibly very large) text file contains ``needle``, line by line."""
+    try:
+        with open(path, errors="replace") as fh:
+            return any(needle in line for line in fh)
+    except OSError:
+        return False
+
+
+def _xml_is_complete(path: Path) -> bool:
+    """Whether vasprun.xml was closed (a killed or running VASP leaves it open)."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 4096))
+            return b"</modeling>" in fh.read()
+    except OSError:
+        return False
+
+
+def _needs_ionic_evidence(vr: Any) -> bool:
+    """A relaxation (IBRION 1/2/3, NSW > 1, EDIFFG != 0) must say it finished.
+
+    pymatgen's ``converged_ionic`` only compares the number of ionic steps with
+    NSW, so any relaxation that stopped early passes it.
+    """
+    def get(key: str, default: Any) -> Any:
+        for src in (vr.incar, vr.parameters):
+            if src and src.get(key) is not None:
+                return src[key]
+        return default
+    try:
+        return (int(get("IBRION", -1)) in (1, 2, 3) and int(get("NSW", 0)) > 1
+                and float(get("EDIFFG", -0.01)) != 0.0)
+    except (TypeError, ValueError):
+        return False
+
+
+# Written by VASP itself, so a log holding one is the engine's output and not only a
+# launcher's (module messages, srun/mpirun text).
+_VASP_TEXT = re.compile(r"^\s*vasp\.\d|^\s*(DAV|RMM|DMP|CGA|SDA):|\bF=|POSCAR found|"
+                        r"entering main loop|REFUSE TO CONTINUE|" + _IONIC_DONE, re.M)
+_OLDER_LOGS = ("vasp.out", "vasp.stdout", "stdout", "stdout.log")
+
+
+def _engine_logs(run_dir: Path) -> List[str]:
+    """Text (tails) of the log(s) holding VASP's own stdout: the executor's
+    run_stdout.log, or older-style logs only when that one holds no VASP output
+    (a command that redirects VASP itself). An older log never overrides it."""
+    own = _read_first_existing(run_dir / "run_stdout.log") or ""
+    if _VASP_TEXT.search(own):
+        return [own]
+    return [t for t in (_read_first_existing(run_dir / n) for n in _OLDER_LOGS)
+            if t and _VASP_TEXT.search(t)]
+
+
+def _ionic_evidence(run_dir: Path) -> Optional[bool]:
+    """Whether VASP says the relaxation finished: OUTCAR if it exists, else the
+    engine's stdout. None when there is neither (nothing to judge by).
+
+    VASP rewrites OUTCAR when it starts; a run that dies before starting can
+    leave an earlier run's OUTCAR, which this cannot tell apart.
+    """
+    outcar = run_dir / "OUTCAR"
+    if outcar.is_file() and outcar.stat().st_size:
+        return _file_contains(outcar, _IONIC_DONE)
+    logs = _engine_logs(run_dir)
+    return any(_IONIC_DONE in t for t in logs) if logs else None
+
+
+def _fatal_message(text: str) -> Optional[str]:
+    """The words of VASP's last fatal-error box in ``text``, or None."""
+    lines = text.splitlines()
+    end = max((i for i, ln in enumerate(lines) if _FATAL_STOP in ln), default=None)
+    if end is None:
+        return None
+    words: List[str] = []
+    for ln in reversed(lines[max(0, end - 40):end]):
+        body = ln.strip()
+        if body.startswith("-----"):
+            break                                    # the box's top border
+        body = body.strip("|").strip()
+        if any(c.islower() for c in body):           # skip the ASCII banner
+            words.append(body)
+    return " ".join(reversed(words)) or "fatal error (no message in the log)"
+
+
+def _correct_convergence(summary: Dict[str, Any], run_dir: Path) -> None:
+    """Correct pymatgen's ``converged`` flags where the run did not finish.
+
+    False where the files say so (xml not closed; VASP's log without "reached
+    required accuracy"). With no log at all, the final forces decide, else the
+    flags are None: missing evidence is not failure.
+    """
+    summary["xml_complete"] = _xml_is_complete(run_dir / "vasprun.xml")
+    needs = summary.pop("_needs_ionic_evidence", False)
+    forces_ok = summary.pop("_forces_below_ediffg", None)
+    if needs and summary.get("converged_ionic"):
+        finished = _ionic_evidence(run_dir)
+        if finished is False:
+            summary["converged_ionic"] = False
+            summary["converged"] = False
+        elif finished is None and not forces_ok and summary.get("converged"):
+            summary["converged_ionic"] = None
+            summary["converged"] = None
+    if not summary["xml_complete"]:
+        summary["converged"] = False
+
+
+def _forces_below_ediffg(vr: Any) -> Optional[bool]:
+    """Final max force against |EDIFFG| (EDIFFG < 0 only); frozen components do not
+    count. None when it cannot be judged, which includes a cell relaxation
+    (ISIF >= 3): its stress must be small too, and forces say nothing about it."""
+    try:
+        import numpy as np
+        if int(vr.parameters.get("ISIF", vr.incar.get("ISIF", 2))) >= 3:
+            return None
+        ediffg = float(vr.parameters.get("EDIFFG", vr.incar.get("EDIFFG")))
+        if ediffg >= 0:
+            return None
+        f = np.array(vr.ionic_steps[-1]["forces"], dtype=float)
+        free = vr.initial_structure.site_properties.get("selective_dynamics")
+        if free is not None:
+            f = np.where(np.array(free, dtype=bool), f, 0.0)
+        return bool(np.linalg.norm(f, axis=1).max() <= abs(ediffg))
+    except Exception:
+        return None
+
+
 def _summarize_vasprun(vasprun_path: Path) -> Dict[str, Any]:
     """Parse ``vasprun.xml`` and extract convergence + energetics.
 
@@ -126,6 +260,9 @@ def _summarize_vasprun(vasprun_path: Path) -> Dict[str, Any]:
     except Exception as e:
         out["convergence_check_error"] = str(e)
 
+    out["_needs_ionic_evidence"] = _needs_ionic_evidence(vr)
+    out["_forces_below_ediffg"] = _forces_below_ediffg(vr)
+
     try:
         out["final_energy"] = float(vr.final_energy)
     except Exception:
@@ -162,6 +299,22 @@ def _summarize_vasprun(vasprun_path: Path) -> Dict[str, Any]:
         out["incar_snapshot_error"] = str(e)
 
     return out
+
+
+def _not_converged_headline(vr: Dict[str, Any]) -> str:
+    """Name what did not converge, with advice for that."""
+    parts = ["Run did NOT converge."]
+    if not vr.get("xml_complete", True):
+        parts.append("vasprun.xml is incomplete: the run was stopped or killed, "
+                     "or is still in progress.")
+    if vr.get("converged_electronic") is False:
+        parts.append("The electronic SCF did not reach EDIFF within NELM: raise NELM, "
+                     "or try ALGO=All or a better starting point.")
+    if vr.get("converged_ionic") is False:
+        parts.append("The ionic relaxation did not finish: continue from CONTCAR, raise "
+                     "NSW, or change the optimizer (IBRION/POTIM); if forces are noisy, "
+                     "a smaller EDIFF.")
+    return " ".join(parts)
 
 
 def snapshot_run(output_dir: str) -> Dict[str, Any]:
@@ -209,7 +362,7 @@ def snapshot_run(output_dir: str) -> Dict[str, Any]:
 
     candidates = ["vasprun.xml", "OUTCAR", "OSZICAR", "CONTCAR",
                   "run_stdout.log", "run_stderr.log",
-                  "vasp.out", "stdout", "stdout.log", "stderr",
+                  "vasp.out", "vasp.stdout", "stdout", "stdout.log", "stderr",
                   "stderr.log"]
     for name in candidates:
         if (out_dir / name).exists():
@@ -220,6 +373,7 @@ def snapshot_run(output_dir: str) -> Dict[str, Any]:
         vr_summary = _summarize_vasprun(vasprun_path)
         summary["vasprun"] = vr_summary
         if "error" not in vr_summary:
+            _correct_convergence(vr_summary, out_dir)
             converged = vr_summary.get("converged")
             if converged is True:
                 summary["convergence_status"] = "converged"
@@ -235,6 +389,7 @@ def snapshot_run(output_dir: str) -> Dict[str, Any]:
                         for n in ("run_stdout.log", "run_stderr.log")) if t and t.strip()]
     legacy = _read_first_existing(
         out_dir / "vasp.out",
+        out_dir / "vasp.stdout",
         out_dir / "stdout",
         out_dir / "stdout.log",
         out_dir / "stderr",
@@ -248,14 +403,24 @@ def snapshot_run(output_dir: str) -> Dict[str, Any]:
         if summary["convergence_status"] == "unknown" and summary["log_error_hints"]:
             summary["convergence_status"] = "failed"
 
+    # VASP's fatal box: the run was stopped, whatever vasprun.xml says. OUTCAR is
+    # searched for the box only (its INCAR echo would match the pattern hints).
+    sources = _engine_logs(out_dir) + [_read_first_existing(out_dir / "OUTCAR") or ""]
+    fatal = next((m for m in map(_fatal_message, sources) if m), None)
+    if fatal:
+        summary["convergence_status"] = "failed"
+        summary["log_error_hints"].insert(0, f"VASP stopped: {fatal}")
+        vr_summary = summary["vasprun"]
+        if isinstance(vr_summary, dict) and "error" not in vr_summary:
+            vr_summary["converged"] = False
+            for key in ("converged_electronic", "converged_ionic"):
+                if vr_summary.get(key):
+                    vr_summary[key] = None            # not known for a stopped run
+
     if summary["convergence_status"] == "converged":
         summary["headline"] = "Run converged successfully."
     elif summary["convergence_status"] == "not_converged":
-        summary["headline"] = (
-            "Run did NOT reach convergence within the requested limits. "
-            "Check NELM/NSW and the convergence criteria; consider "
-            "tightening EDIFF / loosening EDIFFG, or trying ALGO=All."
-        )
+        summary["headline"] = _not_converged_headline(summary["vasprun"])
     elif summary["convergence_status"] == "failed":
         summary["headline"] = (
             "Run appears to have failed (errors found in the log). "

@@ -19,9 +19,26 @@ PHASE_TAGS = {
     "IBRION", "ISIF", "NSW", "POTIM", "NFREE", "EDIFFG", "IOPT", "ISTART", "ICHARG",
     "LCHARG", "LWAVE", "LORBIT", "NEDOS", "LVHAR", "LVTOT", "LELF", "LOPTICS",
     "LEPSILON", "LCALCEPS", "LATTICE_CONSTRAINTS", "SYSTEM", "IMAGES", "SPRING",
-    "SMASS", "TEBEG", "TEEND", "MDALGO", "LDIPOL", "IDIPOL", "DIPOL", "EFIELD",
+    "SMASS", "TEBEG", "TEEND", "MDALGO", "EFIELD",
     "NWRITE", "LREAL_COMPAT",
 }
+
+# A finite-difference deck (IBRION 5/6) can stop with these set, so a fix to another
+# phase never adds or changes them there; a removal still carries.
+_NOT_INTO_FINITE_DIFFERENCES = {"NCORE", "NPAR"}
+
+# The dipole correction describes the slab and works as one setting: carried whole or
+# not at all (IDIPOL without LDIPOL, or a centre without a direction, is another setup).
+_DIPOLE = ("DIPOL", "IDIPOL", "LDIPOL")
+
+
+def _ibrion(tags: Dict[str, Tuple[str, str]]) -> Optional[int]:
+    """IBRION as VASP reads it: the first token (``5 finite differences`` is 5)."""
+    try:
+        return int(tags["IBRION"][0].split()[0])
+    except (KeyError, IndexError, ValueError):
+        return None
+
 
 _TAG = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 
@@ -84,7 +101,10 @@ def carry_phase_fixes(generated: Dict[str, str], ran: Dict[str, str],
     A change carries only where the next phase holds what this phase was
     GENERATED with (the same tag value, or an identical file): a value the next
     phase was generated with on purpose (a tighter EDIFF for a frequency run,
-    tetrahedron smearing for a DOS) is its own and stays.
+    tetrahedron smearing for a DOS) is its own and stays. NCORE/NPAR are never
+    added to or changed in a finite-difference deck (IBRION 5/6), only removed.
+    LDIPOL/IDIPOL/DIPOL carry together or not at all: not where the next phase
+    has its own value for any of them, or an EFIELD.
 
     Returns ``{"input_files": <next phase's files>, "carried": [...], "kept": [...]}``
     where ``carried`` describes each change applied and ``kept`` each change
@@ -100,6 +120,9 @@ def carry_phase_fixes(generated: Dict[str, str], ran: Dict[str, str],
             continue
         if name.upper() == "INCAR" and "INCAR" in nxt:
             g, r, n = _tags(old), _tags(new), _tags(nxt["INCAR"])
+            value = lambda tags, k: tags.get(k, (None,))[0]
+            dipole_ok = ("EFIELD" not in n
+                         and all(value(n, k) == value(g, k) for k in _DIPOLE))
             for key in sorted(set(g) | set(r)):
                 before = g.get(key, (None,))[0]
                 after = r.get(key, (None,))[0]
@@ -108,8 +131,15 @@ def carry_phase_fixes(generated: Dict[str, str], ran: Dict[str, str],
                 if key in PHASE_TAGS:
                     kept.append(f"INCAR {key} (phase-defining)")
                     continue
+                if key in _DIPOLE and not dipole_ok:
+                    kept.append(f"INCAR {key} (the next phase's own dipole setting)")
+                    continue
                 if n.get(key, (None,))[0] != before:
                     kept.append(f"INCAR {key} (the next phase's own value)")
+                    continue
+                if (key in _NOT_INTO_FINITE_DIFFERENCES and after is not None
+                        and _ibrion(n) in (5, 6)):
+                    kept.append(f"INCAR {key} (not for a finite-difference run)")
                     continue
                 nxt["INCAR"] = _set_tag(nxt["INCAR"], key, after)
                 carried.append(f"INCAR {key} removed" if after is None else
