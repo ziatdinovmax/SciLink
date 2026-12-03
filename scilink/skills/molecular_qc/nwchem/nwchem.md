@@ -191,6 +191,8 @@ below; judge them against the request.
   (method, basis, charge, spin, `solvated`). Check that the level, spin and
   solvation are the ones asked for; a removed `cosmo` that still shows
   `solvated`, or a correlated entry whose spin is not the requested one, is wrong.
+  In a `restart` deck, deleting the `cosmo` block does not switch it off: write
+  `cosmo` / `off` / `end`, or use a fresh `start` with the geometry.
 - **SCF convergence** (`parse.last_scf_converged`): NWChem prints an energy for an
   unconverged SCF too; that number is not a result.
 - **Geometry convergence** (`parse.optimization`): for an optimization this must
