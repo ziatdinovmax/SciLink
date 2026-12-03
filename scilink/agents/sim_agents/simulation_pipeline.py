@@ -111,7 +111,7 @@ def _generate_classical_md_inputs(
 
 def _generate_mlip_inputs(
     *, backend, structure_file, request, output_dir, api_key, base_url,
-    model_name,
+    model_name, executor=None,
 ) -> Dict[str, Any]:
     """MLIP MD inputs via ``MLIPAgent.deploy_pretrained`` (ASE runner).
 
@@ -128,13 +128,22 @@ def _generate_mlip_inputs(
     from ...skills._shared.structure_io import structure_elements
     elements, n_atoms = structure_elements(structure_file)
     system_info = {"elements": {e: None for e in elements}, "n_atoms": n_atoms}
+    # The request's conditions (temperature, pressure, lengths, MD vs relaxation)
+    # become the run's settings; without this every run is the runner's default.
+    plan = agent.plan_run_settings(request, structure_file, executor=executor)
     result = agent.deploy_pretrained(
         system_info=system_info,
         research_goal=request,
         structure_file=structure_file,
         backend=backend,
         runner="ase",
+        simulation_params=plan["params"],
     )
+    result["run_settings"] = plan
+    if plan.get("not_covered"):
+        result["not_covered"] = plan["not_covered"]
+    if plan["warnings"]:
+        result["warnings"] = list(result.get("warnings") or []) + plan["warnings"]
     # Normalize to the common input_files shape: the generated run script is
     # the single input artifact. Store its CONTENTS (not its path) — the
     # classical branch does the same (``_generate_classical_md_inputs``), and
@@ -186,11 +195,13 @@ def _generate_inputs(
     potential_selection: Optional[Dict[str, Any]] = None,
     pseudopotential_overrides: Optional[Dict[str, str]] = None,
     allow_phases: bool = False,
+    executor: "Executor | None" = None,
 ) -> Dict[str, Any]:
     """Generate inputs for ``scale``, returning a normalized result.
 
     ``allow_phases`` lets the periodic-DFT agent answer with several chained
     runs (relax -> property); pass it only when every phase will be run.
+    ``executor`` only tells MLIP run planning how long one run may take.
 
     Every branch returns a result dict carrying an ``input_files`` mapping
     (filename → contents), so downstream steps never guess engine
@@ -280,7 +291,7 @@ def _generate_inputs(
             result = _generate_mlip_inputs(
                 backend=None, structure_file=structure_file, request=request,
                 output_dir=output_dir, api_key=api_key, base_url=base_url,
-                model_name=model_name,
+                model_name=model_name, executor=executor,
             )
         else:
             result = _generate_classical_md_inputs(
@@ -308,7 +319,7 @@ def _generate_inputs(
         return _generate_mlip_inputs(
             backend=backend, structure_file=structure_file, request=request,
             output_dir=output_dir, api_key=api_key, base_url=base_url,
-            model_name=model_name,
+            model_name=model_name, executor=executor,
         )
 
     raise ValueError(
@@ -832,6 +843,7 @@ def _run_workflow_once(
             potential_selection=potential_selection,
             pseudopotential_overrides=pseudopotential_overrides,
             allow_phases=True,     # the campaign runs every phase
+            executor=executor,
         )
     except Exception as e:
         result["final_status"] = "failed_input_generation"

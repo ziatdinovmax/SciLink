@@ -59,12 +59,11 @@ def default_run_command(script: str = "{script}") -> Optional[str]:
 
 _THERMO_LOG_NAMES = ("thermo.log",)
 
-# The ASE MD driver writes a single ``# step time(ps) PE(eV) KE(eV) T(K)``
-# header followed by whitespace-delimited rows (see _ase_runner.py). Map only
-# the observables the runner actually logs: temperature and the two energies.
-# It logs NO density / pressure / volume column, so those are deliberately
-# absent here — the gate then SKIPS them rather than compare against a column
-# that does not exist. Header tokens are matched case-insensitively.
+# The ASE MD driver writes a single ``# step time(ps) PE(eV) KE(eV) T(K) ...``
+# header followed by whitespace-delimited rows (see _ase_runner.py). Serve only
+# temperature and the two energies: the later volume and pressure columns have
+# no band that holds for any system (and pressure can be nan), so the gate
+# SKIPS them. Header tokens are matched case-insensitively.
 _HEALTH_COLUMNS: Dict[str, Tuple[str, ...]] = {
     "temperature": ("T(K)", "temperature", "temp"),
     "potential_energy": ("PE(eV)", "poteng", "pe"),
@@ -156,9 +155,9 @@ def read_health_observable(output_dir: str, observable: str,
     back-half (equilibrated) mean. Which observables and plausible bands to
     check live in ``ase.md``'s ``health:`` frontmatter, not here.
 
-    The ASE MD driver logs temperature + energies only — there is NO density /
-    pressure / volume column — so a request for one of those returns ``None``
-    (unknown observable) and the gate skips it rather than misfire.
+    Only temperature and the energies are served; a request for density,
+    pressure or volume returns ``None`` (unknown observable) and the gate skips
+    it rather than misfire.
 
     ``since`` is the wall-clock time just before the run; the log is treated as
     stale (``None`` returned) if it is not newer than that, so a phase that
@@ -197,8 +196,8 @@ TOOL_SPECS = [
             "potential_energy, kinetic_energy) from a finished ASE MD run "
             "directory by parsing its thermo.log. Engine hook for the health "
             "gate; returns None if unreadable. Plausible bands live in ase.md's "
-            "`health:` frontmatter. The ASE MD driver logs no density / "
-            "pressure / volume, so those are not served."
+            "`health:` frontmatter. Density, pressure and volume are not "
+            "served."
         ),
         parameters={
             "output_dir": "Finished ASE run directory (string).",
