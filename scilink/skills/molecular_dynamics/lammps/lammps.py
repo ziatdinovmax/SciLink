@@ -1136,8 +1136,7 @@ def validate_script(
     # reference, not an unrendered template. A bare {name} is not LAMMPS syntax,
     # so it is always suspect (an unrendered template placeholder).
     code = "\n".join(ln.split("#", 1)[0] for ln in lines)
-    defined_vars = set(re.findall(
-        r"(?mi)^\s*variable\s+([A-Za-z_]\w*)\b", code))
+    defined_vars = deck_variables("\n".join(lines))
     referenced = set(re.findall(r"\$\{([A-Za-z_]\w*)\}", code))
     braces = set(re.findall(r"(?<!\$)\{([A-Za-z_]\w*)\}", code))
     unresolved = sorted((referenced - defined_vars) | braces)
@@ -1183,14 +1182,34 @@ def clean_script(text: str) -> str:
     return text.strip()
 
 
+def deck_variables(script: str) -> set:
+    """Names the deck itself defines with a ``variable`` command.
+
+    Any style, anywhere in the deck, across ``&`` continuations, and inside a
+    quoted command (``if ... then "variable T equal 5"``). Comments are ignored.
+    A definition that only refers to itself (``variable T equal ${T}``) gives no
+    value, so it does not count; the template fills it.
+    """
+    code = "\n".join(ln.split("#", 1)[0] for ln in script.splitlines())
+    code = re.sub(r"&[ \t]*\n", " ", code)
+    found = re.findall(r"""(?m)(?:^|["'])\s*variable\s+([A-Za-z_]\w*)\s([^\n]*)""", code)
+    return {name for name, body in found if "${%s}" % name not in body}
+
+
 def substitute_variables(
     script: str,
-    temperature: float = 300.0,
-    pressure: float = 1.0,
-    timestep: float = 2.0,
+    temperature: Optional[float] = 300.0,
+    pressure: Optional[float] = 1.0,
+    timestep: Optional[float] = 2.0,
     data_filename: str = "system.data",
 ) -> str:
-    """Replace common template placeholders with actual values."""
+    """Replace common template placeholders with actual values.
+
+    ``${name}`` is left alone when the deck defines ``variable name``: it is a
+    LAMMPS variable reference, and its own value must win over the plan's. A
+    value of ``None`` (e.g. no pressure in an NVT plan) is never written; the
+    placeholder stays for validation to flag.
+    """
     subs = {
         "${temperature}": temperature, "{temperature}": temperature,
         "${temp}": temperature, "{temp}": temperature,
@@ -1203,8 +1222,13 @@ def substitute_variables(
         "${data_file}": data_filename, "{data_file}": data_filename,
         "${data_filename}": data_filename, "{data_filename}": data_filename,
     }
+    defined = deck_variables(script)
     for pattern, value in subs.items():
-        script = script.replace(pattern, str(value))
+        name = pattern.strip("${}")
+        if value is None or (pattern.startswith("$") and name in defined):
+            continue
+        # a bare {name} must not match inside a ${name} that was left alone
+        script = re.sub(r"(?<!\$)" + re.escape(pattern), lambda m, v=value: str(v), script)
     return script
 
 
