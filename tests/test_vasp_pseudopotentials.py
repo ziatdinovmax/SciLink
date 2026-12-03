@@ -177,6 +177,21 @@ def test_prep_script_assembles_in_poscar_order_with_repeats(tmp_path, library):
 
 
 @pytest.mark.skipif(BASH is None, reason="bash not available")
+def test_prep_script_reads_potcar_tagged_species(tmp_path, library):
+    """A carried CONTCAR (multi-phase runs) may name species by POTCAR on some
+    VASP builds, e.g. ``Ge_d/1a2b``: the element symbol is what counts."""
+    lines = POSCAR_REPEATED.splitlines()
+    lines[5] = "  Si/abc123   Ge_d/def456   Si_GW/0f0f  "
+    files = {"POSCAR": "\n".join(lines) + "\n", "INCAR": "GGA = PE\n",
+             **vp.render_pseudopotential_prep({"Si": "Si", "Ge": "Ge_d"}, ["Si", "Ge", "Si"])}
+    r = _run_prep(tmp_path, files, library)
+    assert r.returncode == 0, r.stderr
+    titels = [ln.split("=", 1)[1].strip() for ln in (tmp_path / "POTCAR").read_text().splitlines()
+              if "TITEL" in ln]
+    assert titels == ["PAW_PBE Si 01Jan2000", "PAW_PBE Ge_d 01Jan2000", "PAW_PBE Si 01Jan2000"]
+
+
+@pytest.mark.skipif(BASH is None, reason="bash not available")
 def test_prep_script_functional_subdir(tmp_path):
     lib = tmp_path / "lib"
     _fake_potcar(lib / "potpaw_PBE" / "Na_pv", "Na_pv", 7, 260)
