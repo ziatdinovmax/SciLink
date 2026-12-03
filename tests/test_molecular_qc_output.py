@@ -1,15 +1,7 @@
-"""Tests for the NWChem deterministic critic hook (``snapshot_run`` via cclib).
+"""Tests for the NWChem deterministic critic hook (``snapshot_run``).
 
-Three layers, by dependency:
-  1. TOOL_SPEC shape + module import — no cclib, no fixture.
-  2. Graceful behavior on an empty/started run dir — no cclib, no fixture.
-  3. Real-output parse — needs cclib AND a captured NWChem ``.out`` fixture.
-
-Layer 3 auto-skips until a real fixture is dropped into
-``tests/fixtures/nwchem/``. NOTE: the project archive's ``3_DFT/nwchem_jobs``
-holds only ``_rdkit.xyz`` INPUTS — NWChem was never run — so no fixture exists
-yet. Capture one short run (e.g. di-n-propylamine) into the fixtures dir to
-activate layer 3, and install cclib in the test env.
+Spec shape, empty/missing folders, and one real single point; the reader on
+many real outputs is in ``test_nwchem_reader.py``.
 """
 
 from pathlib import Path
@@ -49,21 +41,16 @@ def test_snapshot_empty_dir(tmp_path):
     assert out["scf_energy"] is None
 
 
-# ── Layer 3: real parse (needs cclib + a captured fixture) ─────────
+# ── Layer 3: real parse ────────────────────────────────────────────
 
-@pytest.mark.skipif(
-    not FIXTURE_DIR.is_dir() or not any(FIXTURE_DIR.glob("*.out")),
-    reason=("no real NWChem .out fixture captured yet — DFT was never run in "
-            "the archive; drop one into tests/fixtures/nwchem/ to enable"),
-)
-def test_snapshot_real_output():
-    pytest.importorskip("cclib")
-    out = snapshot_run(str(FIXTURE_DIR))
+def test_snapshot_real_output(tmp_path):
+    (tmp_path / "run_stdout.log").write_text(
+        (FIXTURE_DIR / "h2o_b3lyp_smoketest.out").read_text())
+    out = snapshot_run(str(tmp_path))
     assert out["status"] == "ok"
-    assert out["files_found"], "expected the .out file to be discovered"
-    # A converged single point/opt should yield an SCF energy and a verdict.
+    assert out["files_found"] == ["run_stdout.log"]
     assert out["scf_energy"] is not None
-    assert out["convergence_status"] in {"converged", "not_converged", "failed"}
+    assert out["convergence_status"] == "converged"
 
 
 if __name__ == "__main__":
