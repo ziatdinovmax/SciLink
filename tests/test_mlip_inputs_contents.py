@@ -44,6 +44,9 @@ class _FakeMLIPAgent:
     def __init__(self, working_dir, **kw):
         self.working_dir = working_dir
 
+    def plan_run_settings(self, request, structure_file, executor=None):
+        return {"source": "planned", "plan": {}, "params": {}, "warnings": []}
+
     def deploy_pretrained(self, **kw):
         p = Path(self.working_dir) / "run_md.py"
         p.write_text(_SCRIPT_SRC)
