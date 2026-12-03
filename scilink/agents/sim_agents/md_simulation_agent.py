@@ -505,8 +505,11 @@ class MDSimulationAgent(SimulationAgent):
                 pressure=pressure,
                 n_steps=sim.get("n_steps", 1000),
                 output_interval=sim.get("output_interval", 50),
-                device=sim.get("device", "cuda"),
+                device=sim.get("device"),      # None: cuda if available, else cpu
                 fmax=sim.get("fmax", 0.02),
+                equil_steps=sim.get("equil_steps", 0),
+                barostat=sim.get("barostat", "isotropic"),
+                relax_cell=sim.get("relax_cell", True),
                 **reading,
             )
             self.logger.info(

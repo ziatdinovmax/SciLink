@@ -198,10 +198,29 @@ class ClusterExecutor(Executor):
                 continue
             if _stat.S_ISDIR(attr.st_mode):
                 continue
+            # Skip a file the job did not touch (same remote mtime and size as
+            # at its last download): its local copy then stays untouched too, so
+            # the campaign can tell a phase's own outputs from stale ones. A
+            # changed file is downloaded and gets a local (fresh) mtime, which
+            # the engines' log readers compare against the local clock.
+            stamp = (getattr(attr, "st_mtime", None), getattr(attr, "st_size", None))
+            # Present before this job was submitted and unchanged since: not
+            # written by this job (e.g. a leftover in a reused remote folder).
+            pre = (getattr(self, "_presubmit", None) or {}).get(remote_dir) or {}
+            if stamp[0] is not None and pre.get(name) == stamp:
+                continue
+            seen = getattr(self, "_remote_stamps", None)
+            if seen is None:
+                seen = self._remote_stamps = {}
+            key = f"{remote_dir}/{name}"
+            if stamp[0] is not None and seen.get(key) == stamp and (local / name).is_file():
+                continue
             try:
-                self.conn.download(f"{remote_dir}/{name}", str(local / name))
+                self.conn.download(key, str(local / name))
             except Exception as exc:  # noqa: BLE001 — one bad file shouldn't abort
                 logger.warning("ClusterExecutor: could not download %s: %s", name, exc)
+                continue
+            seen[key] = stamp
 
     # ── submit / poll (the non-blocking seam) ─────────────────
 
@@ -242,6 +261,19 @@ class ClusterExecutor(Executor):
                 self.conn.remove(f"{remote_dir}/{name}")
             except Exception as exc:  # noqa: BLE001 — best-effort cleanup
                 logger.warning("ClusterExecutor: could not clear %s: %s", name, exc)
+
+        # What the remote folder already holds, so files this job does not write
+        # are never downloaded as its outputs (remote folders are reused by name).
+        try:
+            pre = {a.filename: (getattr(a, "st_mtime", None), getattr(a, "st_size", None))
+                   for a in self.conn.listdir(remote_dir)
+                   if a.filename not in (".", "..") and not _stat.S_ISDIR(a.st_mode)}
+        except Exception as exc:  # noqa: BLE001 — best effort; without it every file downloads
+            logger.warning("ClusterExecutor: could not list %s before submit: %s", remote_dir, exc)
+            pre = {}
+        if getattr(self, "_presubmit", None) is None:
+            self._presubmit = {}
+        self._presubmit[remote_dir] = pre
 
         for name in (input_files or {}):
             self.conn.upload(str(run_path / name), f"{remote_dir}/{name}")

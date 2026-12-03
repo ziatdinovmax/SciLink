@@ -223,7 +223,7 @@ def test_ase_runner_nvt():
             assert required in content, (
                 f"ASE script missing expected token: {required!r}"
             )
-        assert "from ase.md.npt import NPT" not in content, (
+        assert "MTKNPT" not in content, (
             "NVT requested (pressure=None) but NPT import slipped in"
         )
 
@@ -237,8 +237,8 @@ def test_ase_runner_npt():
             pot, working_dir=td, task="md", pressure=1.0,
         )
         content = Path(path).read_text()
-        assert "from ase.md.npt import NPT" in content
-        assert "externalstress=1.0 * units.bar" in content
+        assert "import IsotropicMTKNPT" in content
+        assert "pressure_au=1.0 * units.bar" in content
 
 
 def test_ase_runner_relax():

@@ -371,6 +371,9 @@ def _format_syntax_issues(issues: List[Dict[str, Any]]) -> str:
 _SNAPSHOT_TAIL_LINES = 80
 _SNAPSHOT_MAX_FILE_BYTES = 256_000
 _SNAPSHOT_MAX_FILES = 40
+# Per executor log appended to a parsed snapshot (see _executor_log_tails); two of
+# these plus a parser's fields stay inside the critic prompt's snapshot budget.
+_EXECUTOR_TAIL_CHARS = 2500
 _SNAPSHOT_SNIFF_BYTES = 8192
 
 
@@ -452,7 +455,8 @@ def _snapshot_run_outputs(output_dir: str, skill: Optional[str]) -> Dict[str, An
     :func:`scilink.skills._shared._registry.get_tool_function`. The
     callable lives alongside its skill markdown (e.g.
     ``scilink/skills/periodic_dft/vasp/vasp_output.py``) and owns its own
-    output shape; this function delegates without inspecting the result.
+    output shape; this function delegates to it and only adds an
+    ``executor_log_tails`` key (see :func:`_executor_log_tails`).
 
     When no skill is active or the active skill registers no
     ``snapshot_run`` callable, falls back to :func:`_generic_snapshot` — a
@@ -477,7 +481,42 @@ def _snapshot_run_outputs(output_dir: str, skill: Optional[str]) -> Dict[str, An
         )
     except LookupError:
         return _generic_snapshot(output_dir)
-    return parser(output_dir)
+    snapshot = parser(output_dir)
+    # A skill parser reports what it knows how to read (convergence, energies,
+    # a fixed list of error patterns). The engine's own output can say more --
+    # an error no pattern names, with the engine's advice on fixing it -- so
+    # the critic also gets the raw tail of what the executor captured.
+    tails = _executor_log_tails(output_dir)
+    if tails and isinstance(snapshot, dict) and "executor_log_tails" not in snapshot:
+        snapshot["executor_log_tails"] = tails
+    return snapshot
+
+
+def _executor_log_tails(output_dir: str) -> Dict[str, str]:
+    """Last lines of the run's captured stdout / stderr, keyed by filename.
+
+    The names are SciLink's executor files (``LocalExecutor.STDOUT_FILE`` /
+    ``STDERR_FILE``; the cluster executor uses the same), not engine-specific.
+    Empty files and unreadable ones are left out. Each tail is also capped in
+    characters, keeping the end: the critic prompt cuts the whole snapshot at a
+    fixed length, and these tails come last, where an error message sits.
+    """
+    from .refinement import LocalExecutor
+    tails: Dict[str, str] = {}
+    for name in (LocalExecutor.STDOUT_FILE, LocalExecutor.STDERR_FILE):
+        path = Path(output_dir) / name
+        try:
+            text = path.read_text(errors="replace") if path.is_file() else ""
+        except OSError:
+            continue
+        if text.strip():
+            tail = "\n".join(text.splitlines()[-_SNAPSHOT_TAIL_LINES:])[-_EXECUTOR_TAIL_CHARS:]
+            # the cap holds for the prompt's JSON form too (non-ASCII escapes
+            # to \uXXXX), so trim from the front until the escaped tail fits
+            while tail and len(json.dumps(tail)) > _EXECUTOR_TAIL_CHARS + 2:
+                tail = tail[len(tail) // 8 or 1:]
+            tails[name] = tail
+    return tails
 
 
 # ──────────────────────────────────────────────────────────────────────────
