@@ -270,7 +270,9 @@ class MDSimulationAgent(SimulationAgent):
             f"{obs_section}"
             f"{planning}\n\n"
             "Use the tables above to select the correct unit system, timestep, and\n"
-            "damping constants for this system type.\n\n"
+            "damping constants for this system type. Give timestep in the engine's\n"
+            "own time unit and name it in timestep_unit: \"fs\" (LAMMPS real), \"ps\"\n"
+            "(LAMMPS metal, GROMACS dt), otherwise null (e.g. LAMMPS lj).\n\n"
             "If the goal calls for a parameter sweep — several independent runs that\n"
             "vary one quantity (e.g. a set of temperatures, pressures, strain rates,\n"
             "or restraint positions) — set requires_multiple_simulations true, set\n"
@@ -283,6 +285,7 @@ class MDSimulationAgent(SimulationAgent):
             '    "temperature": 300.0,\n'
             '    "pressure": 1.0,\n'
             '    "timestep": 2.0,\n'
+            '    "timestep_unit": "fs",\n'
             '    "equilibration_time": 0.5,\n'
             '    "production_time": 1.5,\n'
             '    "requires_multiple_simulations": false,\n'
@@ -303,7 +306,8 @@ class MDSimulationAgent(SimulationAgent):
         params.setdefault("ensemble", "NPT")
         params.setdefault("temperature", temperature)
         params.setdefault("pressure", pressure)
-        params.setdefault("timestep", 2.0)
+        if "timestep" not in params:        # our own fallback value, in fs
+            params["timestep"], params["timestep_unit"] = 2.0, "fs"
         params.setdefault("equilibration_time", 0.5)
         params.setdefault("production_time", 1.5)
         params.setdefault("requires_multiple_simulations", False)
@@ -587,13 +591,30 @@ class MDSimulationAgent(SimulationAgent):
         # `... or <default>`, not `.get(k, <default>)`: a plan may set these keys
         # explicitly to None — e.g. a minimization has no timestep (GROMACS
         # `integrator = steep`) — and a None default would divide-by-None below.
-        ts = plan.get("timestep") or 2.0
-        equil_steps = int(
-            ((plan.get("equilibration_time") or 0.5) * 1e6) / ts
-        )
-        prod_steps = int(
-            ((plan.get("production_time") or 1.5) * 1e6) / ts
-        )
+        def _number(key):
+            try:
+                return float(plan.get(key))
+            except (TypeError, ValueError):
+                return None
+
+        ts = _number("timestep")
+        # A step count needs the timestep's unit: the same number is fs in LAMMPS
+        # real units and ps in metal units or GROMACS. Unknown unit -> no count.
+        unit = str(plan.get("timestep_unit") or "").strip().lower()
+        fs_per_unit = {"fs": 1.0, "ps": 1000.0}.get(unit)
+        if ts:
+            ts_text = f"{ts} {unit}" if fs_per_unit else f"{ts} (in the engine's own time unit)"
+        else:
+            ts_text = "not set by the plan"
+
+        def _length(key, default):
+            ns = _number(key) or default
+            if not (ts and fs_per_unit):
+                return f"{ns} ns"
+            return f"{ns} ns ({round(ns * 1e6 / (ts * fs_per_unit))} steps)"
+
+        equil_text = _length("equilibration_time", 0.5)
+        prod_text = _length("production_time", 1.5)
 
         elements_str = ", ".join(
             f"{e}: {c}"
@@ -642,9 +663,9 @@ class MDSimulationAgent(SimulationAgent):
                 f"- Ensemble: {plan.get('ensemble')}\n"
                 f"- Temperature: {plan.get('temperature')} K\n"
                 f"- Pressure: {plan.get('pressure')} atm\n"
-                f"- Timestep: {ts}\n"
-                f"- Equilibration: {plan.get('equilibration_time')} ns ({equil_steps} steps)\n"
-                f"- Production: {plan.get('production_time')} ns ({prod_steps} steps)\n"
+                f"- Timestep: {ts_text}\n"
+                f"- Equilibration: {equil_text}\n"
+                f"- Production: {prod_text}\n"
                 f"- Outputs: {plan.get('required_outputs', [])}\n"
                 f"{multi_block}\n\n"
                 f"{obs_block_deck}"
@@ -667,8 +688,8 @@ class MDSimulationAgent(SimulationAgent):
                 "You are an MD simulation expert. No engine-specific skill loaded.\n\n"
                 f"GOAL: {goal}\n"
                 f"SYSTEM: {desc} ({info.get('atom_count', 0)} atoms)\n"
-                f"PLAN: {plan.get('ensemble')} at {plan.get('temperature')} K, dt={ts},\n"
-                f"      equil {equil_steps} steps, prod {prod_steps} steps\n"
+                f"PLAN: {plan.get('ensemble')} at {plan.get('temperature')} K, dt={ts_text},\n"
+                f"      equil {equil_text}, prod {prod_text}\n"
                 f"FILE: {data_filename}\n\n"
                 "# GENERATED WITHOUT SKILL -- VERIFY BEFORE RUNNING\n\n"
                 "Return ONLY the input file. No markdown."
