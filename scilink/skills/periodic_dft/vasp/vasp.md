@@ -186,7 +186,11 @@ wrong magnetic ground states, and unreliable forces.
 - K-points should be 1 in the direction perpendicular to the slab
   (the vacuum direction, usually z).
 - Consider dipole corrections for asymmetric slabs: IDIPOL = 3,
-  LDIPOL = .TRUE.
+  LDIPOL = .TRUE. Leave DIPOL out of a generated deck: it is filled in from the
+  structure. Set it only for a deliberate centre, in FRACTIONAL coordinates.
+  Turning the correction on in a later fix needs it too (0.5 0.5 z, z the slab's
+  centre): without DIPOL the SCF of a non-orthorhombic slab can diverge. If the
+  SCF is slow with the correction on: AMIN = 0.01, higher NELM.
 - Use selective dynamics to fix bottom layers of the slab. At least
   half the slab layers should be fixed to represent bulk.
 

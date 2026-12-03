@@ -658,6 +658,7 @@ class PeriodicDFTAgent:
 
         # Deterministic engine-native coordinate file (exact coordinates).
         self._inject_native_structure(result, structure_file, skill_state)
+        result["input_files"] = self._complete_deck(result, result["input_files"], software)
         # Pseudopotentials: resolve the LLM's choice and add the spec + prep script.
         self._inject_pseudopotentials(
             result, pseudo_ctx, software,
@@ -698,6 +699,28 @@ class PeriodicDFTAgent:
         except Exception as exc:
             self.logger.warning("input syntax check failed: %s", exc)
             return files, None
+
+    def _complete_deck(self, result: dict, files: dict, software: str,
+                       structure: Optional[str] = None, phase: str = "") -> dict:
+        """Let the engine skill fill in settings computed from the structure (VASP:
+        the dipole centre). Recorded under ``syntax_check``; never raises."""
+        try:
+            from ...skills._shared._registry import get_tool_function
+            try:
+                complete = get_tool_function("complete_inputs", active_skills=[software])
+            except LookupError:
+                return files
+            files, added = complete(input_files=files, structure=structure)
+            if added:
+                lines = [f"{phase}: {a}" if phase else a for a in added]
+                if not isinstance(result.get("syntax_check"), dict):
+                    result["syntax_check"] = {}
+                result["syntax_check"].setdefault("completed", []).extend(lines)
+                result["warnings"] = list(result.get("warnings") or []) + lines
+                self.logger.info("deck completed: %s", "; ".join(added))
+        except Exception as exc:
+            self.logger.warning("deck completion failed: %s", exc)
+        return files
 
     def _split_phases(self, result: dict, skill_state, allow_phases: bool = True) -> tuple:
         """Normalize a ``phases`` answer. Returns ``(later_phases, error)``: the
@@ -756,6 +779,7 @@ class PeriodicDFTAgent:
             files, check = self._syntax_pass(files, software)
             if check is not None:
                 checks.append({"phase": ph["name"], **check})
+            files = self._complete_deck(result, files, software, first.get(native_file), ph["name"])
             files.update(support)
             phases.append({"name": ph["name"], "input_files": files,
                            "carry": {native_file: final_file}, "keep_outputs": keep})
@@ -931,6 +955,7 @@ class PeriodicDFTAgent:
         # Keep the engine-native coordinate file exact (overwrite any LLM copy)
         # before writing the improved set to disk.
         self._inject_native_structure(result, structure_file, skill_state)
+        result["input_files"] = self._complete_deck(result, result["input_files"], software)
         # Carry the pseudopotential spec + prep script over unchanged: the
         # improvement pass edits settings, not the pseudopotential choice.
         pmeta = self._pseudo_meta(skill_state)

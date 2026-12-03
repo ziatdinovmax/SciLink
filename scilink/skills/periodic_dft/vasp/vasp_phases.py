@@ -131,6 +131,9 @@ def carry_phase_fixes(generated: Dict[str, str], ran: Dict[str, str],
                 if key in PHASE_TAGS:
                     kept.append(f"INCAR {key} (phase-defining)")
                     continue
+                if key == "DIPOL" and after is None and "IDIPOL" in r:
+                    kept.append("INCAR DIPOL (the correction is still on: its centre stays)")
+                    continue
                 if key in _DIPOLE and not dipole_ok:
                     kept.append(f"INCAR {key} (the next phase's own dipole setting)")
                     continue
@@ -149,6 +152,10 @@ def carry_phase_fixes(generated: Dict[str, str], ran: Dict[str, str],
             carried.append(f"{name} (as fixed)")
         else:
             kept.append(f"{name} (not shared with the next phase)")
+    if any(" IDIPOL " in c or " LDIPOL " in c for c in carried):
+        from .vasp_dipole import complete_inputs      # it needs a centre there too
+        nxt, added = complete_inputs(nxt, structure=(ran or {}).get("POSCAR"))
+        carried += added
     return {"input_files": nxt, "carried": carried, "kept": kept}
 
 
