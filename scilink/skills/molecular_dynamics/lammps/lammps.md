@@ -54,7 +54,7 @@ Key characteristics:
 | Semiconductors (Si,C,SiC) | metal | atomic     | tersoff or sw or airebo | External .tersoff/.sw |
 | Oxides, ionic crystals    | real  | charge     | buck/coul/long          | pair_coeff + kspace   |
 | Oxides (reactive/COMB)    | metal | charge     | comb3 or reaxff         | External ffield       |
-| Biomolecular (AMBER)      | real  | full       | lj/charmm/coul/long 10 12 | Embedded in data file |
+| Organic / biomolecular (OpenFF, GAFF, AMBER) | real | full | lj/cut/coul/long 10 | Embedded in data file |
 | Biomolecular (CHARMM)     | real  | full       | lj/charmm/coul/long 10 12 | Embedded in data file |
 | Reactive chemistry        | real  | charge     | reaxff                  | External ffield.reax  |
 | Coarse-grained / LJ fluid | lj   | atomic     | lj/cut                  | pair_coeff commands   |
@@ -75,9 +75,30 @@ CRITICAL: These values are NOT interchangeable across unit systems.
 | Geometry              | boundary | Notes                                   |
 |-----------------------|----------|-----------------------------------------|
 | Bulk 3D periodic      | p p p    | Crystals, liquids, solutions            |
-| Surface slab (z-free) | p p s    | Add 15-30 Å vacuum; no z-barostat      |
+| Slab, any potential without kspace (EAM, Tersoff, ReaxFF, lj/cut) | p p s | Add 15-30 Å vacuum; no z-barostat |
+| Slab with long-range electrostatics (coul/long + kspace) | p p f | `kspace_modify slab 3.0` + reflecting walls; or no vacuum (below) |
 | Wire (y,z free)       | p s s    | 1D periodic                             |
 | Nanoparticle          | s s s    | Non-periodic; shrink-wrapped            |
+
+Slabs with long-range electrostatics (any `coul/long` pair style + PPPM) — use one:
+- **Vacuum kept** (vacuum along z, every atom inside zlo..zhi, molecules whole in
+  z rather than split across the boundary): `boundary p p f`, then after
+  `kspace_style`: `kspace_modify slab 3.0`, plus
+  `fix wall all wall/reflect zlo EDGE zhi EDGE` so no atom leaves the fixed box.
+  Use `pair_modify mix arithmetic` without `tail yes` (LAMMPS warns that tail
+  corrections assume a periodic system). No z-barostat (LAMMPS rejects it);
+  barostat x/y only, or NVT.
+  The slab correction needs an orthogonal box ("Cannot (yet) use PPPM with
+  triclinic box and slab correction"). If the data file has an `xy xz yz` line
+  with zero tilt, put `change_box all ortho` after `read_data` and before
+  `kspace_style`. With real tilt, use an orthogonal supercell or the no-vacuum cell.
+- **No vacuum:** fill the cell with liquid in z and use `boundary p p p`.
+- `p p s` with PPPM does not run ("Cannot use non-periodic boundaries with PPPM"),
+  nor does `p p p` or `p p s` with `kspace_modify slab`.
+- `p p p` with vacuum and no slab correction RUNS without error but is wrong for a
+  slab with a net dipole or charge: the slab interacts with its periodic images
+  through the vacuum. Never use a z-barostat with vacuum: it runs with
+  `p p p` but changes the vacuum uncontrollably.
 
 ### Equilibration protocols
 
