@@ -103,6 +103,11 @@ ui = []
 # workflow runs it before `python -m build`, so release wheels carry it; a
 # source checkout builds it once (or `scilink ui` falls back to Streamlit).
 web = []
+# cclib reads ORCA outputs and NWChem's HOMO-LUMO gap / dipole convergence
+# observables; NWChem runs themselves are read without it.
+qc = [
+    "cclib>=1.8",
+]
 structure-matching = [
     # Cap <2026: pymatgen 2026.x makes pymatgen.analysis a namespace package and
     # drops bundled pymatgen.analysis.phase_diagram, which breaks the emmet-core /
