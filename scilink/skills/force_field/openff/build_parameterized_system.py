@@ -17,6 +17,7 @@ The payload dict is the uniform contract (same keys for every backend):
       "amber_files":      [prmtop, inpcrd],  # source_format == "amber"
       "components":       [...],         # optional
       "coordinates_file": str,          # optional
+      "warnings":         [str, ...],   # optional
     }
 """
 from __future__ import annotations
@@ -36,8 +37,8 @@ def build_parameterized_system(
     extra_force_fields: Optional[List[str]] = None,
     **_ignored: Any,
 ) -> Dict[str, Any]:
-    """Parameterize a packed box with SMIRNOFF + NAGL into a serialized
-    Interchange, returned as the uniform payload dict. Extra keyword arguments
+    """Parameterize a packed box with SMIRNOFF (NAGL charges where the force field
+    has none) into a serialized Interchange, returned as the uniform payload dict. Extra keyword arguments
     (``pdb_file``, ``research_goal``, …) other backends consume are ignored."""
     if not (components and coordinates_file):
         raise ValueError(
@@ -53,6 +54,7 @@ def build_parameterized_system(
         "backend": force_field,
         "n_atoms": int(res["n_atoms"]),
         "total_charge": float(res["total_charge"]),
+        "warnings": list(res.get("warnings") or []),
         "interchange_path": res["interchange_path"],
         "components": components,
         "coordinates_file": coordinates_file,
@@ -75,7 +77,7 @@ TOOL_SPEC = ToolSpec(
         "working_dir": {"type": "string", "description": "where to write the payload"},
         "force_field": {"type": "string", "description": "base SMIRNOFF .offxml (default Sage)"},
         "extra_force_fields": {"type": "list",
-                               "description": "additional .offxml (e.g. water/ion model)"},
+                               "description": "additional .offxml (e.g. another water model)"},
     },
     required=["components", "coordinates_file"],
     signature=("build_parameterized_system(*, components, coordinates_file, "

@@ -96,6 +96,9 @@ class ParameterizedSystem:
     notes:
         Free-text provenance (FF-selection rationale, caveats) — surfaced in
         the run README.
+    warnings:
+        What the backend wants the user to see (the pipeline adds these to the
+        run's warnings).
     """
     backend: str
     source_format: str
@@ -107,6 +110,7 @@ class ParameterizedSystem:
     interchange_path: str = ""
     amber_files: Tuple[str, str] = ("", "")
     notes: str = ""
+    warnings: List[str] = field(default_factory=list)
 
     def to_json(self) -> str:
         """Serialize to JSON (survives the process boundary into an engine
