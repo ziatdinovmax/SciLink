@@ -311,6 +311,14 @@ The data file carries Pair/Bond/Angle/Dihedral Coeffs, so **every `*_style` is
 declared BEFORE `read_data`** and **`kspace_style` AFTER it** (see Command
 ordering). `pair_modify` follows `pair_style`. Do **not** issue
 `pair_coeff`/`bond_coeff` — `read_data` supplies them.
+**Rigid water needs its angle in `fix shake`** (data files from the OpenFF step):
+`m 1.008` alone constrains the O-H bonds and leaves H-O-H free. Take the number from
+the `RIGID WATER` line of the data file analysis and add `a <type>`; LAMMPS must then
+print as many "frozen angles" as there are waters. No `RIGID WATER` line: drop the
+`a` part. If the analysis reports an atom with four H (NH4+, CH4), `m 1.008` **aborts**
+("Shake cluster of more than 4 atoms"): constrain the water by type instead, `fix SHAKE
+all shake 1.0e-5 100 0 b <O-H bond type> a <H-O-H angle type>`, with a 1.0 fs timestep
+for the X-H bonds left flexible. AMBER water (an H-H bond, no angle) takes no `a`.
 ```
 units real
 atom_style full
@@ -328,7 +336,8 @@ read_data {data_filename}
 kspace_style pppm 1.0e-4
 neighbor 2.0 bin
 neigh_modify every 1 delay 0 check yes
-fix SHAKE all shake 1.0e-5 100 0 m 1.008   # constrains X-H bonds (rigid water); enables 2 fs
+# X-H bonds + the water angle (rigid water); enables 2 fs. <HOH> = angle type on the RIGID WATER line
+fix SHAKE all shake 1.0e-5 100 0 m 1.008 a <HOH>
 (dynamics with timestep 2.0, Tdamp 100.0, Pdamp 1000.0)
 ```
 

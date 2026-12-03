@@ -1384,6 +1384,7 @@ Provide a brief summary of what the results mean and any actions needed.
             coordinates_file=payload.get("coordinates_file", ""),
             interchange_path=payload.get("interchange_path", ""),
             amber_files=amber,
+            warnings=list(payload.get("warnings") or []),
         )
 
     def generate_lammps_parameters(self,
