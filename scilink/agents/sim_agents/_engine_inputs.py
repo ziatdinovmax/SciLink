@@ -151,7 +151,7 @@ def _export_files(interchange, software: str, working_dir: str) -> Dict[str, Any
         # deterministic data-only export. Name matches the LAMMPS skill's
         # convention (system.data — the deck's default read_data target).
         data_file = os.path.join(working_dir, "system.data")
-        interchange.to_lammps_datafile(data_file)
+        _with_rigid_geometry(interchange).to_lammps_datafile(data_file)
         _orthogonalize_zero_tilt(data_file)
         return {"structure_file": data_file, "force_field_files": {}}
     if software == "gromacs":
@@ -161,6 +161,80 @@ def _export_files(interchange, software: str, working_dir: str) -> Dict[str, Any
             "force_field_files": {"topology": _first_existing(f"{prefix}.top")},
         }
     raise ValueError(f"unhandled file-writing engine {software!r}")
+
+
+def _with_rigid_geometry(interchange):
+    """A copy of ``interchange`` whose rigid molecules carry their constrained shape.
+
+    The LAMMPS exporter writes the Bonds and Angles parameters and never the
+    Constraints. For a molecule the force field holds fully rigid (every atom pair
+    constrained: rigid water models) those are generic values that are not the
+    model's geometry -- Sage writes 0.975 A / 112.9 deg for TIP3P water, and a
+    deck's SHAKE then holds that shape. Give such molecules bond and angle types
+    of their own, with the lengths and angles of the constraints. The generic
+    types are shared with other molecules (water's with ethanol's O-H and C-O-H),
+    so they are never edited. Returned unchanged when nothing is rigid.
+    """
+    coll = interchange.collections
+    if not {"Constraints", "Bonds", "Angles"} <= set(coll):
+        return interchange
+    import copy
+    import math
+    from itertools import combinations
+    from openff.interchange.models import PotentialKey
+
+    dist: Dict[frozenset, float] = {}
+    for tkey, pkey in coll["Constraints"].key_map.items():
+        d = coll["Constraints"].potentials[pkey].parameters.get("distance")
+        if d is not None:
+            dist[frozenset(tkey.atom_indices)] = float(d.m_as("angstrom"))
+    rigid: Dict[int, int] = {}            # atom -> first atom of its molecule
+    start = 0
+    for mol in interchange.topology.molecules:
+        atoms = range(start, start + mol.n_atoms)
+        if mol.n_atoms >= 3 and all(frozenset(p) in dist for p in combinations(atoms, 2)):
+            rigid.update({a: start for a in atoms})
+        start += mol.n_atoms
+    if not rigid:
+        return interchange
+
+    out = copy.deepcopy(interchange)
+
+    def retype(name, value_of, param):
+        c = out.collections[name]
+        made = {}
+        for tkey, pkey in list(c.key_map.items()):
+            idx = tuple(tkey.atom_indices)
+            if not all(a in rigid for a in idx):
+                continue
+            value = value_of(idx)
+            key = (pkey, round(value, 6))
+            if key not in made:
+                pot = copy.deepcopy(c.potentials[pkey])
+                unit = pot.parameters[param].units
+                pot.parameters[param] = _quantity(value, param).to(unit)
+                made[key] = PotentialKey(id=f"rigid-{len(made)}-{pkey.id}",
+                                         associated_handler=pkey.associated_handler)
+                c.potentials[made[key]] = pot
+            c.key_map[tkey] = made[key]
+        # a type nothing uses any more would only confuse the deck's type numbers
+        used = set(c.key_map.values())
+        for pkey in [k for k in c.potentials if k not in used]:
+            del c.potentials[pkey]
+
+    def angle_of(idx):
+        i, j, k = idx
+        a, b, c = (dist[frozenset(p)] for p in ((i, j), (j, k), (i, k)))
+        return math.degrees(math.acos((a * a + b * b - c * c) / (2 * a * b)))
+
+    retype("Bonds", lambda idx: dist[frozenset(idx)], "length")
+    retype("Angles", angle_of, "angle")
+    return out
+
+
+def _quantity(value: float, param: str):
+    from openff.units import unit
+    return unit.Quantity(value, unit.angstrom if param == "length" else unit.degree)
 
 
 def _orthogonalize_zero_tilt(data_file: str) -> None:

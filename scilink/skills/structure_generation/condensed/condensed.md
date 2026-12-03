@@ -99,7 +99,12 @@ fallback for when no packing library is available.
   `{"components": [{"name": "water", "smiles": "O", "count": 500}, {"name": "Na+", "smiles":
   "[Na+]", "count": 9}, {"name": "Cl-", "smiles": "[Cl-]", "count": 9}]}`. The downstream
   force-field step needs this to know which molecule each atom belongs to (a packed box is only
-  coordinates); the component order and counts must match the packing exactly.
+  coordinates); the component order and counts must match the packing exactly. The **atom
+  order inside each molecule must match its SMILES too**: the atoms the SMILES writes, in that
+  order (an explicit `[H]` counts as written), then the implicit hydrogens (those of the first
+  heavy atom first). Build each molecule from
+  its SMILES (RDKit `AddHs` + embed) so the two agree, or write the SMILES to match a hand-built
+  template. The force-field step refuses a mismatch.
 
 ## Validation
 

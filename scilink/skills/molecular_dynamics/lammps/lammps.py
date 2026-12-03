@@ -771,6 +771,98 @@ def split_shared_types(
             "type_map": type_map, "new_types": new_src}
 
 
+def _bonded_type_lines(data_file: str, info: Dict[str, Any]) -> List[str]:
+    """Bond / angle types with their elements and equilibrium values, and the
+    types rigid water needs in ``fix shake``. Empty without bonds.
+
+    A deck names these types by number (``fix shake ... a <type>``) and the author
+    of the deck does not see the data file, only this summary.
+    """
+    rows: Dict[str, List[List[str]]] = {k: [] for k in (
+        "Atoms", "Bonds", "Angles", "Bond Coeffs", "Angle Coeffs")}
+    sec = None
+    with open(data_file, errors="replace") as fh:
+        for ln in fh:
+            body = ln.split("#", 1)[0].strip()
+            if re.fullmatch(r"[A-Z][A-Za-z ]*", body):
+                sec = body                    # any header, known or not, ends a section
+            elif body and sec in rows:
+                rows[sec].append(body.split())
+    if not rows["Bonds"]:
+        return []
+    col = _type_column_index(info.get("atom_style", "full"))
+    element = {t: e for t, (_m, e) in info["mass_map"].items()}
+    el = {int(r[0]): element.get(int(r[col])) or "?" for r in rows["Atoms"]}
+    bonds = [(int(r[1]), int(r[2]), int(r[3])) for r in rows["Bonds"]]
+    angles = [(int(r[1]), *map(int, r[2:5])) for r in rows["Angles"]]
+    nbr: Dict[int, set] = {}
+    for _t, i, j in bonds:
+        nbr.setdefault(i, set()).add(j)
+        nbr.setdefault(j, set()).add(i)
+    # water: an O bonded to exactly two H, each bonded to nothing else (but the
+    # other H: AMBER topologies hold water rigid with an H-H bond)
+    water: Dict[int, int] = {}
+    for o, hs in nbr.items():
+        if el.get(o) == "O" and len(hs) == 2 and all(
+                el.get(h) == "H" and nbr[h] <= {o} | hs for h in hs):
+            water.update({a: o for a in (o, *hs)})
+
+    def describe(kind, items, coeff_rows):
+        coeff = {int(r[0]): r[1:] for r in coeff_rows}
+        members: Dict[int, set] = {}
+        owners: Dict[int, set] = {}
+        for t, *atoms in items:
+            e = [el.get(a, "?") for a in atoms]
+            e = min(e, e[::-1])
+            members.setdefault(t, set()).add("-".join(e))
+            owners.setdefault(t, set()).add(all(a in water for a in atoms))
+        out = []
+        for t in sorted(members):
+            c = coeff.get(t) or []
+            value = f" {'r0' if kind == 'bond' else 'theta0'}={float(c[1]):.4g}" if (
+                len(c) == 2 and all(re.fullmatch(r"[-+.\deE]+", x) for x in c)) else ""
+            tag = {frozenset({True}): " [water only]",
+                   frozenset({True, False}): " [water AND other molecules]"}.get(
+                       frozenset(owners[t]), "")
+            out.append(f"  {kind} type {t} = {'/'.join(sorted(members[t]))}{value}{tag}")
+        return out, owners
+
+    b_lines, _ = describe("bond", bonds, rows["Bond Coeffs"])
+    a_lines, a_owner = describe("angle", angles, rows["Angle Coeffs"])
+    limit = 24
+    lines = ["", "BONDED TYPES:"]
+    for ls in (b_lines, a_lines):
+        keep = [x for x in ls if "[water" in x] + [x for x in ls if "[water" not in x]
+        lines += keep[:limit] + ([f"  ... {len(keep) - limit} more"] if len(keep) > limit else [])
+    n_water = len(set(water.values()))
+    if n_water:
+        def types(items, want):
+            return sorted({t for t, *at in items if all(a in water for a in at)
+                           and sorted(el[a] for a in at) == want})
+        oh, hh = types(bonds, ["H", "O"]), types(bonds, ["H", "H"])
+        hoh = types(angles, ["H", "H", "O"])
+        if hoh and not hh:
+            s = " ".join(map(str, hoh))
+            shared = any(False in a_owner[t] for t in hoh)
+            lines.append(
+                f"  RIGID WATER: {n_water} molecules, O-H bond type {' '.join(map(str, oh))}, "
+                f"H-O-H angle type {s}. fix shake needs 'a {s}' to hold the angle; LAMMPS "
+                f"must then print '{n_water} = # of frozen angles'."
+                + (" This angle type is shared with other molecules: 'a' freezes theirs "
+                   "too wherever both of their bonds are constrained." if shared else ""))
+        elif hh:
+            lines.append(
+                f"  WATER: {n_water} molecules held by an H-H bond (type "
+                f"{' '.join(map(str, hh))}) and no H-O-H angle (AMBER topology): 'a <type>' "
+                "does not apply.")
+    carriers = sorted({f"{el[a]}H{n}" for a, n in (
+        (a, sum(el.get(x) == "H" for x in xs)) for a, xs in nbr.items()) if n >= 4})
+    if carriers:
+        lines.append(f"  {', '.join(carriers)} present: 'fix shake ... m 1.008' aborts (cluster "
+                     "of more than 4 atoms); constrain by bond type instead.")
+    return lines
+
+
 def format_type_info(data_file: str) -> str:
     """Format data file contents for LLM prompts."""
     info = parse_data_file(data_file)
@@ -804,6 +896,10 @@ def format_type_info(data_file: str) -> str:
     lines.append("ELEMENT COUNTS:")
     for el in sorted(info["element_counts"]):
         lines.append(f"  {el}: {info['element_counts'][el]}")
+    try:
+        lines += _bonded_type_lines(data_file, info)
+    except Exception as e:      # a summary must never break input generation
+        logger.warning("bonded-type summary skipped for %s: %s", data_file, e)
     return "\n".join(lines)
 
 
