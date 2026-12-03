@@ -1151,6 +1151,12 @@ def _run_workflow_once(
             "The engine did not finish cleanly for: "
             + "; ".join(refinement["engine_failures"])
             + ". Those runs were not accepted.")
+    if refinement.get("unassessed"):
+        result.setdefault("warnings", []).append(
+            "The run critic gave no usable verdict for: "
+            + "; ".join(refinement["unassessed"])
+            + ". Those runs were not judged, so they are neither accepted nor "
+            "counted as input failures; their outputs are in the run folder.")
     result["final_status"] = (
         "success" if refinement.get("status") == "success"
         else f"refinement_{refinement.get('status', 'failed')}"
