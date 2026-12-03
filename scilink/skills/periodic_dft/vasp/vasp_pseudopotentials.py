@@ -171,6 +171,9 @@ GGA=$(grep -iE '^[[:space:]]*GGA[[:space:]]*=' INCAR 2>/dev/null | head -1 \
 case "$GGA" in 91) SUB=potpaw_GGA ;; LDA) SUB=potpaw ;; *) SUB=potpaw_PBE ;; esac
 [ -f POSCAR ] || fail "structure: POSCAR not found"
 read -r -a SPECIES <<< "$(sed -n 6p POSCAR)"
+# A carried CONTCAR may name each species by its POTCAR (e.g. Mg_pv/1a2b3c on
+# some VASP builds): keep the element symbol only.
+for i in "${{!SPECIES[@]}}"; do SPECIES[$i]="${{SPECIES[$i]%%/*}}"; SPECIES[$i]="${{SPECIES[$i]%%_*}}"; done
 [ ${{#SPECIES[@]}} -gt 0 ] || fail "POSCAR: line 6 is empty (a VASP5 POSCAR with a species line is required)"
 for el in "${{SPECIES[@]}}"; do
   [[ "$el" =~ ^[A-Z][a-z]?$ ]] || fail "POSCAR: line 6 is not a species line ('$el'); a VASP5 POSCAR with element symbols is required"
