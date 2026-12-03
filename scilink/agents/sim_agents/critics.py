@@ -29,6 +29,7 @@ from __future__ import annotations
 from scilink.auth import edison_api_key
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -199,22 +200,20 @@ class _CriticBase:
             The parsed JSON object, or an error dict with
             ``status="error"`` and the raw response when parsing fails.
         """
-        import re
         response = self.model.generate_content(
             prompt,
             generation_config={"response_mime_type": "application/json"},
         )
-        text = response.text
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            pass
+        text = response.text or ""
         match = re.search(r"\{.*\}", text, re.DOTALL)
-        if match:
+        for candidate in (text, match.group(0) if match else ""):
             try:
-                return json.loads(match.group(0))
+                parsed = json.loads(candidate)
             except json.JSONDecodeError:
-                pass
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+            break                             # a list or a bare value is not a report
         self.logger.error(
             f"Could not parse LLM response as JSON. "
             f"First 400 chars: {text[:400]!r}"
@@ -337,6 +336,14 @@ def _drop_vacuous_fix(report: Dict[str, Any]) -> None:
         logging.getLogger(__name__).warning(note)
 
 
+def _require_verdict(report: Dict[str, Any]) -> None:
+    """A reply that gives neither ``good`` nor ``poor`` is not a pass: it says
+    nothing about what was measured."""
+    from .refinement import UNASSESSED
+    if not isinstance(report.get("verdict"), str) or report["verdict"] not in ("good", "poor"):
+        report["verdict"] = UNASSESSED
+
+
 def _format_syntax_issues(issues: List[Dict[str, Any]]) -> str:
     """Render deterministic syntax issues as a prompt block.
 
@@ -367,85 +374,124 @@ def _format_syntax_issues(issues: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-# Heuristics for the generic snapshot fallback.
-_SNAPSHOT_TAIL_LINES = 80
-_SNAPSHOT_MAX_FILE_BYTES = 256_000
-_SNAPSHOT_MAX_FILES = 40
-# Per executor log appended to a parsed snapshot (see _executor_log_tails); two of
-# these plus a parser's fields stay inside the critic prompt's snapshot budget.
+# Run-output snapshot for the critic prompt. Sizes are JSON characters.
+_SNAPSHOT_PROMPT_CHARS = 12000
+_SNAPSHOT_TAIL_LINES = 80          # per executor log beside a parsed snapshot
 _EXECUTOR_TAIL_CHARS = 2500
-_SNAPSHOT_SNIFF_BYTES = 8192
+_MAIN_CHARS, _STDERR_CHARS, _OTHER_CHARS = 8500, 2000, 800      # generic snapshot
+_SNAPSHOT_MAX_FILES = 40           # names listed
+_SNAPSHOT_MAX_READ = 200
+_SNAPSHOT_READ_BYTES = 65536
+_LOG_NAME = re.compile(r"\.log$|^log\.", re.I)
 
 
-def _looks_like_text(path: Path) -> bool:
-    """Whether a file should be tailed into the generic snapshot.
-
-    Engine-neutral: classifies by content, not by suffix, so any textual log
-    is surfaced (``log.lammps``, ``OUTCAR``, ``stdout``) while binaries
-    (restart files, trajectories, ``.h5``) are skipped. A file is text if it
-    is under the size cap and its leading bytes contain no NUL byte.
-    """
+def _read_tail(path: Path, always_text: bool = False) -> str:
+    """The end of a text file of any size; "" for a binary or unreadable one (a
+    NUL in its first or last bytes), unless it is ``always_text``."""
     try:
-        if path.stat().st_size > _SNAPSHOT_MAX_FILE_BYTES:
-            return False
         with open(path, "rb") as fh:
-            return b"\x00" not in fh.read(_SNAPSHOT_SNIFF_BYTES)
+            head = fh.read(8192)
+            fh.seek(max(0, path.stat().st_size - _SNAPSHOT_READ_BYTES))
+            tail = fh.read(_SNAPSHOT_READ_BYTES)
     except OSError:
-        return False
+        return ""
+    if b"\x00" in head + tail and not always_text:
+        return ""
+    return tail.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+
+
+def _fit(text: str, chars: int, from_end: bool = True) -> str:
+    """The longest end (or start) of ``text`` whose JSON form is ``chars`` long."""
+    kept, used = 0, 0
+    for c in (reversed(text) if from_end else text):
+        used += len(json.dumps(c)) - 2
+        if used > chars:
+            break
+        kept += 1
+    return text[len(text) - kept:] if from_end else text[:kept]
 
 
 def _generic_snapshot(output_dir: str) -> Dict[str, Any]:
     """Build an engine-neutral snapshot of a run directory.
 
-    Lists the directory's files and tails the text/log-like ones so a critic
-    can read real output even when the active skill registers no engine
-    ``snapshot_run`` parser (the prose-only case). The skill's
-    ``interpretation`` prose tells the LLM what to look for in this content;
-    this function only surfaces it. No engine names or filenames are assumed.
+    Tails the directory's text files so a critic can read real output even when
+    the active skill registers no engine ``snapshot_run`` parser (the prose-only
+    case), and lists the files. What the executor captured comes first, then the
+    newest other text files, until the prompt's budget is used. The skill's
+    ``interpretation`` prose tells the LLM what to look for.
 
     Args:
         output_dir: Path to the run directory.
 
     Returns:
-        A dict with a ``files`` listing (name + size) and a ``file_tails``
-        mapping of filename to its last lines, or an ``error`` if the
-        directory is unreadable.
+        A dict with a ``file_tails`` mapping of filename to its last lines and a
+        ``files`` listing (name + size), or an ``error`` if the directory is
+        unreadable.
     """
+    from .refinement import LocalExecutor as Ex
     out = Path(output_dir)
     if not out.exists():
         return {"error": f"output_dir does not exist: {output_dir}"}
-
-    files: List[Dict[str, Any]] = []
-    tails: Dict[str, str] = {}
     try:
-        entries = sorted(p for p in out.iterdir() if p.is_file())
+        stats = {p: p.stat() for p in sorted(out.iterdir()) if p.is_file()}
     except OSError as e:
         return {"error": f"could not list {output_dir}: {e}"}
 
-    for path in entries[:_SNAPSHOT_MAX_FILES]:
-        try:
-            size = path.stat().st_size
-        except OSError:
-            continue
-        files.append({"name": path.name, "size_bytes": size})
-        try:
-            if _looks_like_text(path):
-                text = path.read_text(errors="replace")
-                lines = text.splitlines()
-                tails[path.name] = "\n".join(lines[-_SNAPSHOT_TAIL_LINES:])
-        except OSError:
-            continue
+    first = [Ex.RETURNCODE_FILE, Ex.STDERR_FILE, Ex.STDOUT_FILE]
+    newest = sorted(stats, key=lambda p: (first.index(p.name) if p.name in first else 9,
+                                          -stats[p].st_mtime_ns))
+    listed = sorted(newest, key=lambda p: not (p.name in first or _LOG_NAME.search(p.name)))
+    text = {}
+    for p in listed[:_SNAPSHOT_MAX_READ]:
+        raw = _read_tail(p, always_text=p.name in first)
+        if raw.strip():            # column padding says nothing and costs the budget
+            text[p.name] = "\n".join(re.sub(r"[ \t]+", " ", ln) for ln in raw.splitlines()[-180:])
+    order = [p.name for p in newest if p.name in text]
+    # stdout is the main log; when it is nearly empty, the newest log file is
+    main = Ex.STDOUT_FILE
+    if len(text.get(main, "")) < 2000:
+        main = next((n for n in order if n not in first and _LOG_NAME.search(n)), main)
+        order.sort(key=lambda n: 1 if n == main else 0 if n in first else 2)
 
-    return {
+    snap: Dict[str, Any] = {
         "snapshot_kind": "generic",
         "note": (
             "No engine-specific output parser was registered for the active "
             "skill; this is a generic directory snapshot. Read the file "
             "tails below using the interpretation guidance for this engine."
         ),
-        "files": files,
-        "file_tails": tails,
+        "files": [{"name": p.name, "size_bytes": stats[p].st_size}
+                  for p in listed[:_SNAPSHOT_MAX_FILES]],
+        "files_not_listed": max(0, len(stats) - _SNAPSHOT_MAX_FILES),
+        "file_tails": {},
     }
+    for n in order:
+        cap = _MAIN_CHARS if n == main else _STDERR_CHARS if n in first else _OTHER_CHARS
+        room = _SNAPSHOT_PROMPT_CHARS - len(json.dumps(snap, indent=2)) - len(json.dumps(n)) - 20
+        if room < 100:
+            break
+        snap["file_tails"][n] = _fit(text[n], min(cap, room))
+    return snap
+
+
+def _snapshot_json(snapshot: Dict[str, Any]) -> str:
+    """The snapshot as the critic prompt shows it: valid JSON within the budget.
+    When it does not fit, the log tails are kept, then the smaller facts (a
+    status, a headline); what is too large is shortened."""
+    def dump(d):
+        return json.dumps(d, indent=2, default=str)
+    if len(dump(snapshot)) <= _SNAPSHOT_PROMPT_CHARS:
+        return dump(snapshot)
+    tails = ("executor_log_tails", "file_tails")
+    out: Dict[str, Any] = {}
+    for k in sorted(snapshot, key=lambda k: (k not in tails, len(dump(snapshot[k])))):
+        room = _SNAPSHOT_PROMPT_CHARS - len(dump({**out, k: ""})) - 10
+        if len(dump({**out, k: snapshot[k]})) <= _SNAPSHOT_PROMPT_CHARS:
+            out[k] = snapshot[k]
+        elif room > 100:
+            v = snapshot[k]
+            out[k] = _fit(v if isinstance(v, str) else dump(v), room, from_end=False) + " [cut]"
+    return dump(out)
 
 
 def _snapshot_run_outputs(output_dir: str, skill: Optional[str]) -> Dict[str, Any]:
@@ -504,18 +550,10 @@ def _executor_log_tails(output_dir: str) -> Dict[str, str]:
     from .refinement import LocalExecutor
     tails: Dict[str, str] = {}
     for name in (LocalExecutor.STDOUT_FILE, LocalExecutor.STDERR_FILE):
-        path = Path(output_dir) / name
-        try:
-            text = path.read_text(errors="replace") if path.is_file() else ""
-        except OSError:
-            continue
+        text = _read_tail(Path(output_dir) / name, always_text=True)
         if text.strip():
-            tail = "\n".join(text.splitlines()[-_SNAPSHOT_TAIL_LINES:])[-_EXECUTOR_TAIL_CHARS:]
-            # the cap holds for the prompt's JSON form too (non-ASCII escapes
-            # to \uXXXX), so trim from the front until the escaped tail fits
-            while tail and len(json.dumps(tail)) > _EXECUTOR_TAIL_CHARS + 2:
-                tail = tail[len(tail) // 8 or 1:]
-            tails[name] = tail
+            tails[name] = _fit("\n".join(text.splitlines()[-_SNAPSHOT_TAIL_LINES:]),
+                               _EXECUTOR_TAIL_CHARS)
     return tails
 
 
@@ -940,6 +978,7 @@ class RunCritic(_CriticBase):
                 "error": f"output_dir does not exist: {output_dir}",
             }
 
+        from .refinement import UNASSESSED, known_verdict, usable_fixes
         snapshot = _snapshot_run_outputs(str(out_path), skill)
         skill_context = self._load_skill_section(skill, domain or "")
 
@@ -947,9 +986,16 @@ class RunCritic(_CriticBase):
         # fix patches the real files by their real names with full contents —
         # rather than the critic guessing a filename and emitting a fragment.
         if input_files:
+            def on_disk(name):
+                try:
+                    return (out_path / name).read_bytes().decode("utf-8", "replace") == input_files[name]
+                except OSError:
+                    return False
+            gone = [n for n in input_files if not on_disk(n)]
             input_files_block = (
                 "=== Current input files (patch THESE — reuse the exact "
                 "filenames, return the whole file) ===\n"
+                + (f"(as submitted, no longer on disk in this form: {', '.join(gone)})\n" if gone else "")
                 + _format_input_files(input_files)
             )
         else:
@@ -1063,17 +1109,25 @@ class RunCritic(_CriticBase):
         prompt = self.BASELINE_PROMPT_TEMPLATE.format(
             skill_context=skill_context or "(no engine skill loaded)",
             output_dir=str(out_path),
-            output_snapshot=json.dumps(snapshot, indent=2, default=str)[:12000],
+            output_snapshot=_snapshot_json(snapshot),
             input_files_block=input_files_block,
             research_goal=research_goal,
             fixes_directive=fixes_directive,
             observable_coverage=observable_coverage,
         )
         report = self._generate_json(prompt)
+        if not known_verdict(report):
+            # One re-ask: a long whole-file fix is easily cut off or mis-quoted.
+            report = self._generate_json(
+                prompt + "\n\nYour previous reply was not a complete JSON object with one "
+                "of the verdicts above. Return ONLY that JSON object.")
+        # Still none: not a judgement on the run, in either direction.
+        report["verdict"] = known_verdict(report) or UNASSESSED
         report.setdefault("status", "success")
         if fixes_mode == "skip":
             report["suggested_fixes"] = None
         else:
+            report["suggested_fixes"] = usable_fixes(report.get("suggested_fixes"), out_path)
             _drop_vacuous_fix(report)
         return report
 
@@ -1216,7 +1270,7 @@ class ReferencePropertyCritic(_CriticBase):
         )
         report = self._generate_json(prompt)
         report.setdefault("status", "success")
-        report.setdefault("verdict", "good")
+        _require_verdict(report)
         report.setdefault("failure_class", None)
         report.setdefault("per_measurement", [])
         return report
@@ -1571,7 +1625,7 @@ class TrendCritic(_CriticBase):
         )
         report = self._generate_json(prompt)
         report.setdefault("status", "success")
-        report.setdefault("verdict", "good")
+        _require_verdict(report)
         report.setdefault("failure_class", None)
-        report.setdefault("consistent", report.get("verdict") != "poor")
+        report.setdefault("consistent", {"good": True, "poor": False}.get(report["verdict"]))
         return report

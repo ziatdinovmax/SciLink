@@ -240,6 +240,14 @@ class Executor(ABC):
         """
 
 
+_MAX_KEPT_OUTPUT = 1_000_000      # per stream of a timed-out run: its end
+
+
+def _as_text(data: Any) -> str:
+    data = (data or "")[-_MAX_KEPT_OUTPUT:]
+    return data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
+
+
 class LocalExecutor(Executor):
     """Run inputs as a local subprocess in the run directory.
 
@@ -282,11 +290,21 @@ class LocalExecutor(Executor):
                 cwd=str(run_path),
                 capture_output=True,
                 text=True,
+                # engines print whatever they like (a Latin-1 author name): an
+                # undecodable byte must not cost the run
+                encoding="utf-8",
+                errors="replace",
                 timeout=self.timeout,
             )
         except subprocess.TimeoutExpired as e:
+            # keep what the run had written: for an engine that logs to stdout
+            # it is the whole result so far
+            wrote = _as_text(e.stdout)
+            if wrote:
+                (run_path / self.STDOUT_FILE).write_text(wrote, encoding="utf-8")
             (run_path / self.STDERR_FILE).write_text(
-                f"Timed out after {self.timeout}s\n{e}", encoding="utf-8"
+                f"{_as_text(e.stderr)}\nTimed out after {self.timeout}s\n{e}".lstrip("\n"),
+                encoding="utf-8",
             )
             (run_path / self.RETURNCODE_FILE).write_text("timeout", encoding="utf-8")
             return {
@@ -385,6 +403,13 @@ class RefinementContext:
     health_bounds: Optional[List[Dict[str, Any]]] = None
     history: List[Dict[str, Any]] = field(default_factory=list)
     interact: Optional[InteractFn] = None
+    # The current phase's files as submitted and as on disk after its last run,
+    # every such pair so far, and whether the one allowed repeat was used
+    # (loop-managed, for the stall check).
+    submitted: Dict[str, str] = field(default_factory=dict, repr=False)
+    deck: Dict[str, str] = field(default_factory=dict, repr=False)
+    tried: List[tuple] = field(default_factory=list, repr=False)
+    repeated: bool = field(default=False, repr=False)
 
     def record(
         self,
@@ -448,9 +473,9 @@ class AutonomousPolicy(RefinementPolicy):
     driven by the critic, not by a fixed verdict threshold: any verdict below
     ``good`` is refined *only* when the critic proposed an actionable fix (its
     ``suggested_fixes`` is its "re-running with this would help" signal) and
-    the loop is still making progress. So a fixable warning gets a correction
-    attempt, while a benign warning the critic offers no fix for — or a
-    stalled loop — stops. Bounded by fixes-available, the stall check, and the
+    that fix is new. So a fixable warning gets a correction attempt, while a
+    benign warning the critic offers no fix for — or a fix that leads back to a
+    deck already run — stops. Bounded by fixes-available, the stall check, and the
     cycle budget.
     """
 
@@ -464,8 +489,8 @@ class AutonomousPolicy(RefinementPolicy):
         # Below good: refine only if the critic flagged something actionable.
         if not verdict.get("suggested_fixes"):
             return CycleDecision.STOP
-        # ...and only while the verdict is still improving.
-        if _stalled(ctx):
+        # ...and only while it proposes something not yet run.
+        if _stalled(ctx, verdict):
             return CycleDecision.STOP
         return CycleDecision.REFINE
 
@@ -475,8 +500,8 @@ class AutopilotPolicy(RefinementPolicy):
 
     Applies fixes automatically, but if a human-feedback handle is present it
     surfaces low-confidence pre-run changes for a one-line confirmation.
-    Refines while the result is below acceptable and improving; stops when it
-    converges or stalls.
+    Refines while the result is below acceptable and the critic proposes a fix
+    not yet run; stops when it converges or stalls.
     """
 
     def approve_change(self, proposed_inputs, verdict, ctx):
@@ -503,8 +528,8 @@ class AutopilotPolicy(RefinementPolicy):
             return CycleDecision.STOP
         if not verdict.get("suggested_fixes"):
             return CycleDecision.STOP
-        # Stop if the last cycle did not improve the verdict (stalled).
-        if _stalled(ctx):
+        # Stop if the fix leads back to a deck already run (stalled).
+        if _stalled(ctx, verdict):
             return CycleDecision.STOP
         return CycleDecision.REFINE
 
@@ -566,15 +591,108 @@ def _is_affirmative(answer: Optional[str]) -> bool:
     return (answer or "").strip().lower() in {"y", "yes", "ok", "go", "refine"}
 
 
-def _stalled(ctx: RefinementContext) -> bool:
-    """Whether the last two cycles of the current phase did not improve."""
-    if len(ctx.history) < 2:
+def _same_deck(a: Dict[str, str], b: Dict[str, str]) -> bool:
+    """Same files, ignoring only whitespace at line ends (a critic re-types whole
+    files; blank lines and the final newline can matter to an engine)."""
+    def norm(d):
+        return {n: [ln.rstrip() for ln in t.split("\n")] for n, t in d.items()}
+    return norm(a) == norm(b)
+
+
+def _stalled(ctx: RefinementContext, verdict: Dict[str, Any]) -> bool:
+    """Whether the proposed fix leads back to a deck this phase already ran.
+
+    The verdict label is no measure of progress: a deck with two faults reads
+    ``needs_fixes`` twice although the first was fixed. Repeating a deck is what
+    cannot help; a new one is bounded by the cycle budget. One repeat is allowed
+    after the ENGINE failed (not a timeout), which a node or a licence can cause.
+
+    An acceptable result is polished only while the verdict strictly improves.
+    """
+    if _is_acceptable(verdict):
+        if len(ctx.history) < 2:
+            return False
+        last, prev = ctx.history[-1], ctx.history[-2]
+        rank = _VERDICT_RANK.get
+        return (last.get("phase") == prev.get("phase")
+                and rank(last.get("verdict"), 0) <= rank(prev.get("verdict"), 0))
+    fixes = verdict.get("suggested_fixes") or {}
+    if not any(_same_deck({**ctx.deck, **fixes}, disk) or _same_deck({**ctx.submitted, **fixes}, sent)
+               for sent, disk in ctx.tried):
         return False
-    last, prev = ctx.history[-1], ctx.history[-2]
-    if last.get("phase") != prev.get("phase"):
+    failure = str(verdict.get("engine_failure") or "")
+    if failure and "timed out" not in failure and not ctx.repeated:
+        ctx.repeated = True
         return False
-    rank = _VERDICT_RANK.get
-    return rank(last.get("verdict"), 0) <= rank(prev.get("verdict"), 0)
+    return True
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Critic replies
+# ──────────────────────────────────────────────────────────────────────────
+
+UNASSESSED = "unassessed"
+
+
+def known_verdict(verdict: Any) -> Optional[str]:
+    """The verdict string of a critic reply, normalized, or None if it has none."""
+    v = verdict.get("verdict") if isinstance(verdict, dict) else None
+    v = v.strip().lower() if isinstance(v, str) else None
+    return v if v in (*_VERDICT_RANK, UNASSESSED) else None
+
+
+def usable_fixes(fixes: Any, run_dir: Any) -> Optional[Dict[str, str]]:
+    """The proposed whole-file replacements, keyed by plain file name, or None.
+    One entry that cannot be written (not text, not encodable, not directly in the
+    run folder) rejects the whole set: half a fix is not the fix proposed."""
+    if not isinstance(fixes, dict) or not fixes:
+        return None
+    root, ok = os.path.realpath(run_dir), {}
+    for name, text in fixes.items():
+        try:
+            folder, plain = os.path.split(os.path.normpath(os.path.join(root, name)))
+            (name + text).encode("utf-8")
+            good = (os.path.realpath(folder) == root and bool(plain) and plain not in ok
+                    and not set(name) & set("\\\x00"))
+        except (TypeError, ValueError, AttributeError):      # not text / not encodable
+            good = False
+        if not good:
+            logger.warning("proposed fix dropped: %r is not a file name and text", name)
+            return None
+        ok[plain] = text
+    return ok
+
+
+def _assess(run_critic: _RunCriticLike, phase_name: str, **kwargs: Any) -> Dict[str, Any]:
+    """The critic's verdict on a finished run, or an explicit ``unassessed`` one.
+
+    A critic that raises (a provider error) or gives no usable verdict says
+    nothing about the run: it is neither accepted nor blamed on the deck, and
+    what earlier cycles and phases recorded is kept. A cause named as the
+    structure keeps its routing. A Stop or cancel is a ``BaseException`` and
+    passes through.
+    """
+    try:
+        reply = run_critic.assess(**kwargs)
+    except Exception as e:  # noqa: BLE001 - any critic failure is the same fact
+        reply = {"error": f"{type(e).__name__}: {e}"}
+    known = known_verdict(reply)
+    if known and known != UNASSESSED:
+        return {**reply, "verdict": known, "suggested_fixes":
+                usable_fixes(reply.get("suggested_fixes"), kwargs["output_dir"])}
+    reply = reply if isinstance(reply, dict) else {}
+    why = reply.get("error") or f"no usable verdict: {reply.get('verdict')!r}"
+    logger.warning("phase %s could not be assessed: %s", phase_name, why)
+    cause = reply.get("failure_class")
+    return {**reply, "status": "error", "verdict": UNASSESSED, "run_status": None, "error": why,
+            "failure_class": cause if cause == "structure" else None, "suggested_fixes": None}
+
+
+def _end_status(verdict: Dict[str, Any]) -> str:
+    """How a phase that stops on ``verdict`` ended."""
+    if _is_acceptable(verdict):
+        return "success"
+    return UNASSESSED if verdict.get("verdict") == UNASSESSED else "stopped"
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -595,6 +713,27 @@ def _phase_goal(ctx: "RefinementContext", phase: Phase) -> str:
             f"into this run.]")
 
 
+_MAX_SHOWN_INPUT = 200_000        # bytes; a larger file is not re-read
+
+
+def _on_disk(deck: Dict[str, str], run_dir: str,
+             before: Dict[str, Optional[tuple]]) -> Dict[str, str]:
+    """``deck`` with each small text file the run touched as it now is on disk.
+    Only files whose stamp changed: a cluster run's local copies may be older
+    than what was submitted. Shown and compared, never written back."""
+    shown = dict(deck)
+    for name in deck:
+        path = Path(run_dir) / name
+        try:
+            if _written_since(run_dir, name, before) and path.stat().st_size <= _MAX_SHOWN_INPUT:
+                data = path.read_bytes()
+                if b"\x00" not in data:
+                    shown[name] = data.decode("utf-8", errors="replace")
+        except OSError:
+            continue
+    return shown
+
+
 def _refine_phase(
     phase: Phase,
     executor: Executor,
@@ -612,20 +751,34 @@ def _refine_phase(
 
     Returns:
         A phase record: ``phase``, ``status`` (``"success"``, ``"stopped"``,
-        ``"aborted"``, or ``"exhausted"``), ``cycles``, ``verdict``, and
-        ``run_status``.
+        ``"aborted"``, ``"exhausted"``, or ``"unassessed"`` when the critic gave
+        no verdict), ``cycles`` (runs made), ``verdict``, and ``run_status``.
     """
+    # ``deck`` is every file of the phase as on disk after the run, what the
+    # critic sees; ``inputs`` is what the next run WRITES -- all of it first, then
+    # only the fix, so a file the run or its setup step changed in place stays.
     inputs = phase.input_files
     completed: List[str] = []
+    deck: Dict[str, str] = dict(phase.input_files or {})
     ctx.cycle = 0
+    ctx.submitted, ctx.tried = {}, []
+    ctx.repeated = False
+    runs = 0
     last_verdict: Dict[str, Any] = {}
     phase_status = "failed"
     violations = None          # the final cycle's health violations (if any)
     gate_unchecked = False     # gated but no observable could be read
 
     while ctx.cycle < ctx.max_cycles:
+        names = {**deck, **(inputs or {})}
+        before = _file_stamps(phase.run_dir, names)
         result, violations, inputs, checked = _run_phase_health_gated(
             inputs, phase, executor, ctx, allow_retry=True)
+        runs += 1
+        deck = _on_disk({**deck, **(inputs or {})}, result.get("output_dir", phase.run_dir), before)
+        ctx.submitted = {**ctx.submitted, **(inputs or {})}
+        ctx.deck = deck
+        ctx.tried.append((ctx.submitted, deck))
         gate_unchecked = checked is False
 
         if result.get("status") == "error":
@@ -646,12 +799,13 @@ def _refine_phase(
         # Pass physical evidence only when there is a violation, so a critic that
         # predates the `physical_findings` argument is unaffected on clean runs.
         extra = {"physical_findings": [v.reason for v in violations]} if violations else {}
-        verdict = run_critic.assess(
+        verdict = _assess(
+            run_critic, phase.name,
             output_dir=result.get("output_dir", phase.run_dir),
             research_goal=_phase_goal(ctx, phase),
             skill=ctx.skill,
             domain=ctx.domain,
-            input_files=inputs,
+            input_files=deck,
             **extra,
         )
         if violations:
@@ -670,12 +824,12 @@ def _refine_phase(
 
         decision = policy.after_run(result, verdict, ctx)
         if decision == CycleDecision.STOP:
-            phase_status = "success" if _is_acceptable(verdict) else "stopped"
+            phase_status = _end_status(verdict)
             break
 
         fixes = verdict.get("suggested_fixes")
         if not fixes:
-            phase_status = "success" if _is_acceptable(verdict) else "stopped"
+            phase_status = _end_status(verdict)
             break
 
         approved = policy.approve_change(fixes, verdict, ctx)
@@ -685,17 +839,20 @@ def _refine_phase(
         inputs = _complete_inputs(approved, phase, ctx, completed)
         ctx.cycle += 1
     else:
-        # Budget exhausted without an acceptable verdict.
-        phase_status = "exhausted"
+        # Budget spent: an acceptable last verdict stands (the critic wanted to
+        # polish it further), otherwise the phase ran out.
+        phase_status = "success" if _is_acceptable(last_verdict) else "exhausted"
 
     rec = {
         "phase": phase.name,
         "status": phase_status,
-        "cycles": ctx.cycle + 1,
+        "cycles": runs,
         "verdict": last_verdict.get("verdict"),
         "run_status": last_verdict.get("run_status"),
         "failure_class": last_verdict.get("failure_class"),
     }
+    if phase_status == UNASSESSED:
+        rec["error"] = last_verdict.get("error") or "the critic gave no usable verdict"
     if last_verdict.get("engine_failure"):
         rec["engine_failure"] = last_verdict["engine_failure"]
     if completed:
@@ -741,7 +898,8 @@ def _run_once_phase(
             "Executor could not launch combine phase %s: %s",
             phase.name, result.get("error"),
         )
-    verdict = run_critic.assess(
+    verdict = _assess(
+        run_critic, phase.name,
         output_dir=result.get("output_dir", phase.run_dir),
         research_goal=_phase_goal(ctx, phase),
         skill=ctx.skill,
@@ -752,11 +910,13 @@ def _run_once_phase(
     ctx.record(phase, result, verdict)
     rec = {
         "phase": phase.name,
-        "status": "success" if _is_acceptable(verdict) else "stopped",
+        "status": _end_status(verdict),
         "cycles": 1,
         "verdict": verdict.get("verdict"),
         "run_status": verdict.get("run_status"),
     }
+    if rec["status"] == UNASSESSED:
+        rec["error"] = verdict.get("error") or "the critic gave no usable verdict"
     if verdict.get("engine_failure"):
         rec["engine_failure"] = verdict["engine_failure"]
     if checked is False:
@@ -1445,7 +1605,8 @@ def run_campaign(
         pre_run_verdict: Optional input-validator report for the pre-run gate.
 
     Returns:
-        A dict with ``status`` (``"success"``, ``"aborted"``, or ``"failed"``),
+        A dict with ``status`` (``"success"``, ``"aborted"``, ``"failed"``, or
+        ``"unassessed"`` when a run's critic gave no verdict),
         ``stages`` (per-stage status + member records), ``phases`` (every phase
         record, flattened in execution order — back-compatible with the
         single-chain result), and the full ``history``.
@@ -1504,7 +1665,8 @@ def run_campaign(
         if stage.kind == "combine":
             rec = _run_once_phase(stage.phases[0], executor, run_critic, ctx)
             flat.append(rec)
-            status = "success" if rec["status"] == "success" else "failed"
+            status = (rec["status"] if rec["status"] in ("success", UNASSESSED)
+                      else "failed")
             stage_records.append({
                 "name": stage.name, "parallel": False, "kind": "combine",
                 "status": status, "members": [rec],
@@ -1547,7 +1709,7 @@ def run_campaign(
                 flat.append(rec)
                 members.append(rec)
                 if rec["status"] != "success":
-                    status = ("aborted" if rec["status"] == "aborted"
+                    status = (rec["status"] if rec["status"] in ("aborted", UNASSESSED)
                               else "failed")
                     break
             stage_records.append({
@@ -1589,6 +1751,8 @@ def run_campaign(
                 status = "success"
             elif any_aborted and n_success == 0:
                 status = "aborted"
+            elif (n_success + sum(m["status"] == UNASSESSED for m in members)) >= required:
+                status = UNASSESSED      # nothing but the missing verdicts is short
             else:
                 status = "failed"
             stage_records.append({
@@ -1598,7 +1762,7 @@ def run_campaign(
             })
 
         if status != "success":
-            overall = "aborted" if status == "aborted" else "failed"
+            overall = status if status in ("aborted", UNASSESSED) else "failed"
             break
 
     result = {"status": overall, "stages": stage_records, "phases": flat,
@@ -1635,6 +1799,9 @@ def run_campaign(
                        for p in flat if p.get("engine_failure")]
     if engine_failures:
         result["engine_failures"] = engine_failures
+    unassessed = [f"{p['phase']}: {p.get('error')}" for p in flat if p.get("status") == UNASSESSED]
+    if unassessed:
+        result["unassessed"] = unassessed
     if dry_run_record is not None:
         result["dry_run"] = dry_run_record
     if carry_failures:     # a later phase that could not start says why

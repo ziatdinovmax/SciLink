@@ -751,7 +751,8 @@ def _run_tracked(argv, *, timeout=None, input=None, text=True, cwd=None, env=Non
             _end_leftover_group(proc)
         except subprocess.TimeoutExpired:
             _kill_process_tree(proc, grace=0.5)
-            raise subprocess.TimeoutExpired(argv, timeout)
+            out, err = _output_after_kill(proc)
+            raise subprocess.TimeoutExpired(argv, timeout, output=out, stderr=err)
         except BaseException:
             _kill_process_tree(proc, grace=0.5)
             raise
@@ -768,6 +769,20 @@ def _run_tracked(argv, *, timeout=None, input=None, text=True, cwd=None, env=Non
             pass
         raise
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def _output_after_kill(proc, wait=5.0):
+    """What a timed-out, just-killed process had written: ``(stdout, stderr)``,
+    each None when there is none. Bounded: an orphan that still holds the pipe
+    open must not hang the caller. Never raises, so it cannot replace the
+    ``TimeoutExpired`` being reported."""
+    try:
+        return proc.communicate(timeout=wait)
+    except subprocess.TimeoutExpired as still_open:
+        return still_open.output, still_open.stderr     # bytes, even in text mode
+    except Exception as e:  # noqa: BLE001 - e.g. strict decoding of binary output
+        logging.debug(f"output of a timed-out process could not be read: {e}")
+        return None, None
 
 
 def run_generated_script(script_path, *, timeout=None, args=None, cwd=None, extra_env=None):
