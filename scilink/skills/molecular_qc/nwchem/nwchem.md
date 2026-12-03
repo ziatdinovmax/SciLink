@@ -78,6 +78,7 @@ blocks plus one or more `task` lines that execute them in order.
 
 **Deck skeleton:**
 
+    start amine
     title "amine CO2 carbamate"
     charge 0
     geometry units angstrom
@@ -96,6 +97,12 @@ blocks plus one or more `task` lines that execute them in order.
     task dft freq
     task dft energy
 
+**Every self-contained deck begins with `start <name>`.** With neither `start`
+nor `restart`, NWChem silently restarts from any `.db` already in the folder, and
+a setting deleted from the deck (`cosmo`, `disp`, a convergence threshold) stays
+on. `start` begins from a clean database. Use a short name, the same one in every
+deck of one system.
+
 **Implicit solvation (COSMO) block** — append before the task lines for
 solution-phase work:
 
@@ -108,6 +115,7 @@ active for the energy/thermo tasks whose solution-phase values you report.
 
 **Charged ion pair example** (carbamate anion):
 
+    start carbamate
     charge -1
     ...
     dft
@@ -120,10 +128,24 @@ active for the energy/thermo tasks whose solution-phase values you report.
     task dft optimize
     task dft freq
 
-**Post-HF single point** (CCSD(T) via TCE on a DFT geometry):
+**Post-HF single point** (CCSD(T) via TCE). TCE takes its reference from the
+`scf` block, not from `dft`: a `mult` in the `dft` block does not reach it, and an
+even-electron open shell then runs as a singlet without any error. Give the spin
+there (`nopen` = multiplicity − 1; omit `rohf`/`nopen` for a singlet). TCE also
+needs an Abelian group, so build the geometry with `noautosym` (in the first deck
+of the chain when the geometry comes from an earlier one):
 
+    start methylene
+    geometry units angstrom noautosym
+      <element>  x  y  z
+      ...
+    end
     basis
       * library def2-tzvp
+    end
+    scf
+      rohf
+      nopen 2
     end
     tce
       ccsd(t)
@@ -131,25 +153,55 @@ active for the energy/thermo tasks whose solution-phase values you report.
     task tce energy
 
 **Per-phase decks:** emit one deck per phase (optimize, freq, single-point)
-when staging, each reading the previous phase's geometry, so the refinement
-loop can run, assess, and fix each phase independently.
+when staging, so the refinement loop can run, assess, and fix each phase
+independently. The decks share a folder; the first begins `start <name>` with the
+geometry, and each later one begins `restart <name>` and has NO geometry block: it
+then uses the optimized geometry, charge and basis from the database. An inline
+geometry in a later deck would run on the unoptimized input, and `load <name>.db`
+is an error (a `.db` is not a coordinate file).
+
+    restart amine
+    dft
+      xc b3lyp
+      disp vdw 3
+      mult 1
+    end
+    task dft freq
+
+A `restart` deck keeps every earlier setting it does not change. To turn one off,
+say so (`cosmo` / `off` / `end`; deleting the `cosmo` block is not enough, and
+`unset cosmo:*` stops the run), or use a fresh `start` with the geometry.
+
+**Numerical frequencies** (`task ... freq numerical`, and any method without an
+analytic Hessian) store finished displacements in `<name>.fdrst`. A killed run
+leaves that file. A `restart` frequency deck then reuses the stored points, even if
+the functional changed, or stops with a database error after a new `start`
+optimization. After a killed or changed numerical-frequency run, put the
+optimization and the frequencies in ONE deck that begins with `start`; that
+recomputes every point. (`<name>.drv.hess` is also reused, even by `start`; it only
+affects the optimizer's first steps, not the converged result.)
 
 ## interpretation
 
 Read a finished run against the calculation's intent, not just exit status.
-The deterministic snapshot (`nwchem_output.snapshot_run`, via cclib) surfaces
-the fields below; judge them against the request.
+The deterministic snapshot (`nwchem_output.snapshot_run`) surfaces the fields
+below; judge them against the request.
 
-- **SCF convergence** (cclib `scfenergies`): the SCF energy must be present
-  and converged for any result to be meaningful. A missing/last-iteration
-  energy with no convergence flag means the SCF did not finish.
-- **Geometry convergence** (cclib `optdone`): for an optimization this must be
-  True; if False the geometry is still moving and the energy is not a minimum.
-- **Imaginary frequencies** (cclib `vibfreqs`, negative values): a genuine
+- **Energies** (`parse.energies`, Hartree): the last energy of each level
+  (method, basis, charge, spin, `solvated`). Check that the level, spin and
+  solvation are the ones asked for; a removed `cosmo` that still shows
+  `solvated`, or a correlated entry whose spin is not the requested one, is wrong.
+  In a `restart` deck, deleting the `cosmo` block does not switch it off: write
+  `cosmo` / `off` / `end`, or use a fresh `start` with the geometry.
+- **SCF convergence** (`parse.last_scf_converged`): NWChem prints an energy for an
+  unconverged SCF too; that number is not a result.
+- **Geometry convergence** (`parse.optimization`): for an optimization this must
+  be `converged`; otherwise the energy is not at a stationary point.
+- **Imaginary frequencies** (`parse.imaginary_freqs_cm1`): a genuine
   minimum has zero; one imaginary mode is a transition state; several usually
-  mean a bad geometry or too-loose optimization. Thermochemistry is only valid
-  at a true minimum.
-- **Thermochemistry** (cclib `enthalpy`, `freeenergy`, in Hartree): use these
+  mean a bad geometry or too-loose optimization. Minimum thermochemistry is only
+  valid at a true minimum.
+- **Thermochemistry** (`enthalpy_hartree`, `free_energy_hartree`): use these
   for ΔH / ΔG of reaction. Reaction ΔH = Σ products − Σ reactants; for the
   carbamate equilibrium include amine, CO2, carbamate, ammonium, and ion pair.
 - **Basis/method warnings:** watch for "basis not found for element", linear
@@ -170,6 +222,9 @@ the inputs — charge/multiplicity, missing solvation, basis — before the numb
 - `charge` is set and consistent with the species; spin `mult` is consistent
   with the electron count (even electrons → singlet unless deliberately
   open-shell; odd electrons → multiplicity 2 and an unrestricted method).
+- The deck begins with `start <name>`, or with `restart <name>` and no geometry
+  block when it continues an earlier deck. An open-shell TCE deck sets the spin in
+  `scf`, and a TCE geometry has `noautosym` (or an Abelian group).
 - The method block matches the task line: `dft` block ↔ `task dft ...`,
   `tce`/`mp2` block ↔ `task tce/mp2 ...`. A `task dft` with no `dft` block, or
   a post-HF task with no correlated method block, will fail.

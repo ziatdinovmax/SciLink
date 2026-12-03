@@ -6,7 +6,7 @@ the engine-neutral driver resolves these by name through the skill registry.
 - ``set_convergence_param`` writes one basis-set ladder value into the deck
   (every ``* library <basis>`` line in the ``basis … end`` block).
 - ``read_convergence_observable`` reads the convergence observable
-  (total energy, HOMO–LUMO gap, dipole) from a finished run via cclib.
+  (total energy from the log; HOMO–LUMO gap and dipole via cclib, optional).
 
 Which basis ladder, observable, and tolerance to use is declared in the
 ``convergence:`` block of ``nwchem.md``'s frontmatter — not here.
@@ -65,17 +65,15 @@ _CORRELATED_ENERGY_RES = (
 
 
 def _find_nwchem_log(output_dir: str):
-    """The NWChem output log in a run dir (LocalExecutor writes run_stdout.log)."""
+    """The NWChem output log in a run dir: the same choice as ``snapshot_run``
+    (an empty run_stdout.log is passed over for a redirected output)."""
     from pathlib import Path
+    from .nwchem_output import pick_log
     d = Path(output_dir)
-    for name in ("run_stdout.log", "stdout", "nwchem.out"):
-        if (d / name).is_file():
-            return d / name
-    for pattern in ("*.out", "*.nwo", "*.log"):
-        hits = sorted(d.glob(pattern))
-        if hits:
-            return hits[-1]
-    return None
+    if not d.is_dir():
+        return None
+    chosen = pick_log(d)
+    return None if chosen["doubt"] else chosen["path"]   # a rung needs its own output
 
 
 def _read_total_energy_eV(output_dir: str):
@@ -93,6 +91,9 @@ def _read_total_energy_eV(output_dir: str):
         text = log.read_text(errors="replace")
     except OSError:
         return None
+    from .nwchem_output import _BANNER
+    if _BANNER in text:                       # the last run only
+        text = text[text.rindex(_BANNER):]
     for rx in _CORRELATED_ENERGY_RES:
         matches = rx.findall(text)
         if matches:
@@ -262,7 +263,7 @@ TOOL_SPECS = [
         name="read_convergence_observable",
         description=(
             "Read a convergence observable (total_energy, homo_lumo_gap, "
-            "dipole) from a finished NWChem run directory via cclib. Engine "
+            "dipole) from a finished NWChem run directory. Engine "
             "hook for the convergence sweep; returns None if unreadable."
         ),
         parameters={
