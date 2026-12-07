@@ -78,6 +78,31 @@ def _tags(incar: str) -> Dict[str, Tuple[str, str]]:
     return out
 
 
+_TRUE, _FALSE = {"T", "TRUE", ".TRUE.", ".T."}, {"F", "FALSE", ".FALSE.", ".F."}
+
+
+def _same(a: Optional[str], b: Optional[str]) -> bool:
+    """Whether two INCAR values mean the same: ``400`` = ``400.0`` = ``4E2``,
+    ``.TRUE.`` = ``T``, case ignored; anything else compared as text, token by token."""
+    if a is None or b is None:
+        return a is b
+    ta, tb = a.upper().split(), b.upper().split()
+    if len(ta) != len(tb):
+        return False
+    for x, y in zip(ta, tb):
+        if x == y:
+            continue
+        if (x in _TRUE and y in _TRUE) or (x in _FALSE and y in _FALSE):
+            continue
+        try:
+            if float(x.replace("D", "E")) == float(y.replace("D", "E")):
+                continue
+        except ValueError:
+            pass
+        return False
+    return True
+
+
 def _set_tag(incar: str, key: str, value: Optional[str]) -> str:
     """Set ``key`` (or drop it when ``value`` is None) in every statement that holds
     it, keeping the other statements on a shared line; append when absent."""
@@ -122,11 +147,11 @@ def carry_phase_fixes(generated: Dict[str, str], ran: Dict[str, str],
             g, r, n = _tags(old), _tags(new), _tags(nxt["INCAR"])
             value = lambda tags, k: tags.get(k, (None,))[0]
             dipole_ok = ("EFIELD" not in n
-                         and all(value(n, k) == value(g, k) for k in _DIPOLE))
+                         and all(_same(value(n, k), value(g, k)) for k in _DIPOLE))
             for key in sorted(set(g) | set(r)):
                 before = g.get(key, (None,))[0]
                 after = r.get(key, (None,))[0]
-                if before == after:
+                if _same(before, after):
                     continue
                 if key in PHASE_TAGS:
                     kept.append(f"INCAR {key} (phase-defining)")
@@ -137,7 +162,7 @@ def carry_phase_fixes(generated: Dict[str, str], ran: Dict[str, str],
                 if key in _DIPOLE and not dipole_ok:
                     kept.append(f"INCAR {key} (the next phase's own dipole setting)")
                     continue
-                if n.get(key, (None,))[0] != before:
+                if not _same(n.get(key, (None,))[0], before):
                     kept.append(f"INCAR {key} (the next phase's own value)")
                     continue
                 if (key in _NOT_INTO_FINITE_DIFFERENCES and after is not None

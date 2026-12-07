@@ -27,7 +27,10 @@ logger = logging.getLogger(__name__)
 # summary can flag known failure modes even when vasprun.xml is missing
 # or unparseable.
 _VASP_ERROR_HINTS = [
-    ("ZBRENT", "ionic optimization stuck — try IBRION=1 or tighten POTIM"),
+    # the fatal wording only: healthy line-search relaxations print many routine
+    # "ZBRENT: bracketing found / interpolating / can't locate minimum, use default step"
+    ("ZBRENT: fatal",          # "fatal error in bracketing", "fatal internal in ..."
+     "ionic optimization stuck — try IBRION=1 or tighten POTIM"),
     # "(NELM)" as in VASP's "... not achieved in the given number of steps (NELM)";
     # bare NELM also matches the INCAR echo and the routine NELMDL start-up warning
     ("(NELM)", "electronic SCF failed to converge — increase NELM, try ALGO=All or a better starting point"),

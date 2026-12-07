@@ -616,6 +616,7 @@ def _refine_phase(
         ``run_status``.
     """
     inputs = phase.input_files
+    completed: List[str] = []
     ctx.cycle = 0
     last_verdict: Dict[str, Any] = {}
     phase_status = "failed"
@@ -681,7 +682,7 @@ def _refine_phase(
         if approved is None:
             phase_status = "aborted"
             break
-        inputs = approved
+        inputs = _complete_inputs(approved, phase, ctx, completed)
         ctx.cycle += 1
     else:
         # Budget exhausted without an acceptable verdict.
@@ -697,6 +698,8 @@ def _refine_phase(
     }
     if last_verdict.get("engine_failure"):
         rec["engine_failure"] = last_verdict["engine_failure"]
+    if completed:
+        rec["completed_inputs"] = completed
     # A phase that ended unresolved on a measured non-physical value carries its
     # reasons; it is labelled health_gate unless the critic named a more specific
     # cause (structure / force_field) with its own campaign routing.
@@ -1341,9 +1344,72 @@ def _propagate_fixes(prev: Phase, nxt: Phase, ctx: "RefinementContext") -> Optio
         logger.warning("carry_phase_fixes failed for %s -> %s: %s", prev.name, nxt.name, e)
         return f"{prev.name} was changed during refinement; carrying it to {nxt.name} failed: {e}"
     nxt.input_files = dict(out.get("input_files") or nxt.input_files)
-    carried = out.get("carried") or []
-    return (f"{prev.name} -> {nxt.name}: carried {', '.join(carried)}" if carried
+    carried, kept = out.get("carried") or [], out.get("kept") or []
+    note = (f"{prev.name} -> {nxt.name}: carried {', '.join(carried)}" if carried
             else f"{prev.name} was changed during refinement; nothing shared with {nxt.name}")
+    return note + (f"; not carried: {', '.join(kept)}" if kept else "")
+
+
+def _set_aside_outputs(prev: Phase, nxt: Phase, index: int,
+                       before_prev: Optional[Dict[str, Optional[tuple]]] = None) -> None:
+    """Before ``nxt`` runs in the folder ``prev`` used, move ``prev``'s kept
+    outputs (not its input files) into ``phase_logs/`` (deleted when
+    the copy is already there). Otherwise a run that writes nothing leaves the
+    previous phase's OUTCAR / vasprun.xml to be judged as its own. Files outside
+    ``keep_outputs`` (CHGCAR, WAVECAR) stay for later phases to read. A file
+    ``prev`` did not write (unchanged since ``before_prev``) is older still and
+    is deleted, never filed under ``prev``."""
+    for name in prev.keep_outputs:
+        # inputs stay: a later phase that leaves out e.g. KPOINTS runs on the one in
+        # place, as before; only results can be mistaken for the next phase's own
+        if (name in (nxt.input_files or {}) or name in (prev.input_files or {})
+                or name == LocalExecutor.STDOUT_FILE):
+            continue
+        src = Path(prev.run_dir) / name
+        if not src.is_file():
+            continue
+        dst = Path(prev.run_dir) / PHASE_LOG_DIR / f"{index:02d}_{Path(prev.name).name}.{name}"
+        try:
+            if dst.is_file() or not _written_since(prev.run_dir, name, before_prev):
+                src.unlink()
+            else:
+                dst.parent.mkdir(exist_ok=True)
+                shutil.move(str(src), str(dst))
+        except OSError as e:
+            logger.warning("could not set aside %s of phase %s: %s", name, prev.name, e)
+
+
+def _complete_inputs(inputs: Optional[Dict[str, str]], phase: Phase,
+                     ctx: "RefinementContext", added: Optional[List[str]] = None
+                     ) -> Optional[Dict[str, str]]:
+    """Let the engine skill fill in what a deck needs and can be computed exactly
+    (VASP: the dipole centre) on a deck the critic or validator changed, as
+    generation does. Each addition is appended to ``added`` (it is made after any
+    approval, so it is recorded on the result). Never raises; a skill without the
+    hook changes nothing."""
+    if not inputs or not ctx.skill:
+        return inputs
+    try:
+        from ...skills._shared._registry import get_tool_function
+        complete = get_tool_function("complete_inputs", active_skills=[ctx.skill])
+    except Exception:
+        return inputs
+    try:
+        structure = None
+        on_disk = Path(phase.run_dir) / "POSCAR"
+        if "POSCAR" not in inputs:
+            structure = ((phase.input_files or {}).get("POSCAR")
+                         or (on_disk.read_text(encoding="utf-8", errors="replace")
+                             if on_disk.is_file() else None))
+        done, new = complete(input_files=dict(inputs), structure=structure)
+        for a in new:
+            logger.warning("%s: %s", phase.name, a)
+            if added is not None:
+                added.append(f"{phase.name}: {a}")
+        return done
+    except Exception as e:
+        logger.warning("completing the inputs of %s failed: %s", phase.name, e)
+        return inputs
 
 
 def run_campaign(
@@ -1420,7 +1486,9 @@ def run_campaign(
     if gated is None:
         return {"status": "aborted", "reason": "pre-run inputs rejected",
                 "stages": [], "phases": [], "history": ctx.history}
-    first_phase.input_files = gated
+    gate_added: List[str] = []
+    first_phase.input_files = _complete_inputs(gated, first_phase, ctx, gate_added)
+    phase_notes.extend(gate_added)
 
     # ── Pre-run gate (2): cheap engine dry-run — converge the deck to a clean
     #    setup before the expensive run. Engine-neutral (skipped when the active
@@ -1458,6 +1526,9 @@ def run_campaign(
                         members.append(rec)
                         status = "failed"
                         break
+                if ph.run_dir in shared_dirs and ph.run_dir in prev_phase:
+                    _set_aside_outputs(prev_phase[ph.run_dir], ph, log_index.get(ph.run_dir, 0),
+                                      prev_before.get(ph.run_dir))
                 before = _file_stamps(ph.run_dir, carry_sources | set(ph.keep_outputs))
                 rec = _refine_phase(ph, executor, run_critic, policy, ctx)
                 prev_before[ph.run_dir] = before
