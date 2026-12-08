@@ -201,3 +201,17 @@ def test_the_dipole_group_compares_values_not_spelling():
     ran = full.replace("LDIPOL = .TRUE.", "LDIPOL = .FALSE.")
     out = carry_phase_fixes({"INCAR": full}, {"INCAR": ran}, {"INCAR": nxt})
     assert "LDIPOL = .FALSE." in out["input_files"]["INCAR"]
+
+
+def test_a_repeated_fix_is_caught_when_scilink_completes_it(tmp_path):
+    """#852's stall check must compare the deck that would run: the critic repeats an
+    INCAR without DIPOL, SciLink adds it, so the raw fix never equals what ran."""
+    fix = {"verdict": "needs_fixes", "run_status": "succeeded",
+           "suggested_fixes": {"INCAR": "IBRION = 2\nIDIPOL = 3\nLDIPOL = .TRUE.\n"}}
+    ex = FakeVasp()
+    ph = Phase(name="relax", input_files={"INCAR": "IBRION = 2\n", "POSCAR": _slab_poscar()},
+               run_command="vasp_std", run_dir=str(tmp_path / "run"))
+    ctx = RefinementContext(research_goal="CO on Pt", skill="vasp", domain="periodic_dft", max_cycles=5)
+    out = run_campaign([Stage(name="run", phases=[ph])], ex, Critic([fix]), policy_for("autonomous"), ctx)
+    assert len(ex.runs) == 2                      # the fixed deck ran once, the repeat did not
+    assert out["phases"][0]["status"] != "success"

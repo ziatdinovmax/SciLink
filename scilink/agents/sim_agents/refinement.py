@@ -410,6 +410,9 @@ class RefinementContext:
     deck: Dict[str, str] = field(default_factory=dict, repr=False)
     tried: List[tuple] = field(default_factory=list, repr=False)
     repeated: bool = field(default=False, repr=False)
+    # What the loop adds to an approved fix before it runs (the skill's
+    # complete_inputs), so the stall check compares the deck that would run.
+    complete: Optional[Callable[[Dict[str, str]], Dict[str, str]]] = field(default=None, repr=False)
 
     def record(
         self,
@@ -617,6 +620,8 @@ def _stalled(ctx: RefinementContext, verdict: Dict[str, Any]) -> bool:
         return (last.get("phase") == prev.get("phase")
                 and rank(last.get("verdict"), 0) <= rank(prev.get("verdict"), 0))
     fixes = verdict.get("suggested_fixes") or {}
+    if fixes and ctx.complete is not None:
+        fixes = ctx.complete(dict(fixes)) or fixes     # e.g. the DIPOL SciLink adds after approval
     if not any(_same_deck({**ctx.deck, **fixes}, disk) or _same_deck({**ctx.submitted, **fixes}, sent)
                for sent, disk in ctx.tried):
         return False
@@ -763,6 +768,7 @@ def _refine_phase(
     ctx.cycle = 0
     ctx.submitted, ctx.tried = {}, []
     ctx.repeated = False
+    ctx.complete = lambda f: _complete_inputs(f, phase, ctx, quiet=True)
     runs = 0
     last_verdict: Dict[str, Any] = {}
     phase_status = "failed"
@@ -1540,8 +1546,8 @@ def _set_aside_outputs(prev: Phase, nxt: Phase, index: int,
 
 
 def _complete_inputs(inputs: Optional[Dict[str, str]], phase: Phase,
-                     ctx: "RefinementContext", added: Optional[List[str]] = None
-                     ) -> Optional[Dict[str, str]]:
+                     ctx: "RefinementContext", added: Optional[List[str]] = None,
+                     quiet: bool = False) -> Optional[Dict[str, str]]:
     """Let the engine skill fill in what a deck needs and can be computed exactly
     (VASP: the dipole centre) on a deck the critic or validator changed, as
     generation does. Each addition is appended to ``added`` (it is made after any
@@ -1562,7 +1568,7 @@ def _complete_inputs(inputs: Optional[Dict[str, str]], phase: Phase,
                          or (on_disk.read_text(encoding="utf-8", errors="replace")
                              if on_disk.is_file() else None))
         done, new = complete(input_files=dict(inputs), structure=structure)
-        for a in new:
+        for a in ([] if quiet else new):
             logger.warning("%s: %s", phase.name, a)
             if added is not None:
                 added.append(f"{phase.name}: {a}")
