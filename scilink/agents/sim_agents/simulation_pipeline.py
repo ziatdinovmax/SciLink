@@ -685,6 +685,9 @@ def _run_workflow_once(
                     "total_charge": psystem.total_charge,
                 }
                 result["steps_completed"].append("force_field")
+                ff_warnings = getattr(psystem, "warnings", None)
+                if ff_warnings:
+                    result.setdefault("warnings", []).extend(ff_warnings)
 
                 # Pre-run reference-property validation — the pre-PRODUCTION
                 # catch. Validate the force field against known constituent
@@ -744,6 +747,11 @@ def _run_workflow_once(
                             structure_path = written["structure_file"]
                             force_field_files = written["force_field_files"] or None
                             result["force_field"]["reparameterized"] = True
+                            # the corrected model's own warnings replace the first one's
+                            kept = [w for w in result.get("warnings") or []
+                                    if w not in (ff_warnings or [])]
+                            result["warnings"] = kept + list(
+                                getattr(psystem, "warnings", None) or [])
                             result.setdefault("warnings", []).append(
                                 "Pre-run validation flagged the force field; it was "
                                 "reparameterized and re-validated. Production uses "
