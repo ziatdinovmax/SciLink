@@ -229,9 +229,10 @@ ReaxFF:
 4. pair_coeff (or potential file reference)
 5. kspace_style, special_bonds (if needed)
 6. neighbor, neigh_modify
-7. group, region definitions
+7. group, region and variable definitions (a `variable` before any line that uses
+   `${name}`: LAMMPS substitutes it when it reads the line)
 8. fix commands (shake, thermostat, barostat, deform)
-9. compute, variable definitions
+9. compute definitions
 10. thermo, thermo_style, dump, restart
 11. timestep
 12. minimize (if needed)

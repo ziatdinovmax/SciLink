@@ -521,7 +521,8 @@ def parse_data_file(data_file: str,
 
     # the water types a deck's fix shake must name (validate_script checks them)
     try:
-        info["rigid_water"] = _rigid_water(_topology(data_file, info), info)
+        info["rigid_water"] = (_rigid_water(_topology(data_file, info), info)
+                               if info.get("bond_count") else None)
     except Exception as e:      # the summary must never break input generation
         logger.warning("rigid-water types not read from %s: %s", data_file, e)
         info["rigid_water"] = None
@@ -833,7 +834,9 @@ def _rigid_water(top: Optional[Dict[str, Any]], info: Optional[Dict[str, Any]] =
             "water_only_angles": sorted(t for t, u in used.items() if u == {True}),
             "atom_types": sorted({col_t[a] for a in water if a in col_t}),
             "h_masses": sorted({(info or {}).get("mass_map", {}).get(col_t[a], (None,))[0]
-                                for a in water if a in col_t and el.get(a) == "H"} - {None})}
+                                for a in water if a in col_t and el.get(a) == "H"} - {None}),
+            "o_masses": sorted({(info or {}).get("mass_map", {}).get(col_t[a], (None,))[0]
+                                for a in water if a in col_t and el.get(a) == "O"} - {None})}
 
 
 def _bonded_type_lines(data_file: str, info: Dict[str, Any]) -> List[str]:
@@ -1000,7 +1003,8 @@ def _shake_fixes(lines: List[str]) -> List[Dict[str, List[str]]]:
     out = []
     for line in joined:
         parts = line.split()
-        if len(parts) < 4 or parts[0].lower() != "fix" or parts[3].lower() not in ("shake", "rattle"):
+        # shake/kk, rattle/... : accelerated variants of the same constraint
+        if len(parts) < 4 or parts[0].lower() != "fix" or parts[3].lower().split("/")[0] not in ("shake", "rattle"):
             continue
         vals: Dict[str, List[str]] = {"group": [parts[2]]}
         key = None
@@ -1016,15 +1020,16 @@ def _shake_fixes(lines: List[str]) -> List[Dict[str, List[str]]]:
 
 def _holds_water_bonds(fix: Dict[str, List[str]], water: Dict[str, Any]) -> Optional[bool]:
     """Whether this shake constrains water's O-H bonds (``m`` within LAMMPS's 0.1 of
-    water's H mass, ``b`` with a water O-H type, ``t`` with a water atom type); None
-    when it cannot be told (a group other than ``all``, variables, type labels)."""
+    water's H or O mass -- ``m`` holds every bond touching an atom of that mass --,
+    ``b`` with a water O-H type, ``t`` with a water atom type); None when it cannot
+    be told (a group other than ``all``, variables, type labels)."""
     if fix.get("group", ["all"])[0] != "all":
         return None                      # group membership is not known here
     unknown = False
-    h_masses = water.get("h_masses") or [1.008]
+    masses = (water.get("h_masses") or [1.008]) + (water.get("o_masses") or [])
     for v in fix.get("m", []):
         try:
-            if any(abs(float(v) - m) <= 0.1 for m in h_masses):
+            if any(abs(float(v) - m) <= 0.1 for m in masses):
                 return True
         except ValueError:
             unknown = True
@@ -1045,9 +1050,11 @@ def _check_shake_angles(lines: List[str], system_info: Optional[Dict[str, Any]],
     that molecule instead. Both run without any error from LAMMPS."""
     fixes = _shake_fixes(lines)
     named = [v for f in fixes for v in f.get("a", [])]
-    for v in named:
-        if v.startswith("<"):
-            errors.append(f"fix shake 'a {v}': a placeholder, not an angle type number")
+    for f in fixes:
+        for key in ("b", "a", "t", "m"):
+            for v in f.get(key, []):
+                if v.startswith("<"):
+                    errors.append(f"fix shake '{key} {v}': a placeholder, not a value")
 
     def readable(f):                         # a variable or a type label cannot be checked
         return all(v.startswith("<") or re.fullmatch(r"\d+", v) for v in f.get("a", []))
@@ -1061,15 +1068,21 @@ def _check_shake_angles(lines: List[str], system_info: Optional[Dict[str, Any]],
     hoh = set(water["hoh"])
     hoh_s = " ".join(map(str, sorted(hoh)))
     if not fixes:
-        warnings.append(f"{water['n_water']} water molecules and no fix shake / rattle: water is "
-                        f"flexible (rigid water: fix shake ... a {hoh_s})")
+        warnings.append(f"{water['n_water']} water molecules and no fix shake / rattle found. "
+                        f"For rigid water: fix shake ... a {hoh_s}; ignore if water is held "
+                        "another way or meant to be flexible")
         return
     # Water's O-H bonds held but its angle left free is neither the rigid nor the
-    # flexible model. A deck that does not constrain water's bonds (water held by
-    # fix rigid, or flexible on purpose) is not judged here.
-    if not hoh <= numbers and any(_holds_water_bonds(f, water) and readable(f) for f in fixes):
+    # flexible model. Each shake is judged on its own 'a' values: one fix that held
+    # the angle (perhaps unfixed since) does not cover another that does not. A deck
+    # that does not constrain water's bonds (water held by fix rigid, or flexible on
+    # purpose) is not judged here.
+    def own_angles(f):
+        return {int(v) for v in f.get("a", []) if re.fullmatch(r"\d+", v)}
+    if any(_holds_water_bonds(f, water) and readable(f) and not hoh <= own_angles(f) for f in fixes):
         errors.append(f"fix shake holds the water O-H bonds but not its angle: add 'a {hoh_s}' "
-                      f"(H-O-H angle type of the {water['n_water']} water molecules)")
+                      f"(H-O-H angle type of the {water['n_water']} water molecules) to every "
+                      "shake that constrains them")
     other = sorted(numbers - set(water["water_only_angles"]) - hoh)
     if other:
         warnings.append(f"fix shake 'a {' '.join(map(str, other))}': not water's angle type ({hoh_s}); "
@@ -1147,7 +1160,7 @@ def validate_script(
             fix_id = parts[1]
             group = parts[2]
             style = parts[3].lower()
-            if "shake" in style or "rattle" in style:
+            if style.split("/")[0] in ("shake", "rattle"):
                 result["has_shake"] = True
             if style in ("npt", "nph", "nvt"):
                 family = "nvt" if style == "nvt" else "npt"
@@ -1375,6 +1388,12 @@ def validate_script(
     unresolved = sorted((referenced - defined_vars) | braces)
     if unresolved:
         errors.append(f"Unresolved template variables: {unresolved}")
+    early = _used_before_defined("\n".join(lines))
+    if early:
+        errors.append("Variables used before their 'variable' command (LAMMPS substitutes ${name} "
+                      "when it reads the line, so it stops there): "
+                      + "; ".join(f"${{{n}}} on line {u}, defined on line {d}" for n, u, d in early)
+                      + ". Define variables before the commands that use them.")
 
     # ── Force field completeness ──
     if system_info:
@@ -1429,19 +1448,57 @@ def deck_variables(script: str) -> set:
     return {name for name, body in found if "${%s}" % name not in body}
 
 
+def _used_before_defined(script: str) -> List[tuple]:
+    """``(name, line of first use, line of first definition)`` for every ${name}
+    used on an earlier line than the deck's first ``variable name`` command that
+    gives it a value. Line numbers are the file's (a continued command counts at
+    its first line); comments are ignored. Quoted text of ``if``, ``fix ... print``
+    and ``run ... every`` is substituted only when LAMMPS executes it, so it is not
+    a use at read time. A ``variable T equal ${T}`` line is a use like any other:
+    with no other definition the template fills it before LAMMPS sees it."""
+    lines, buf, start = [], "", None
+    for k, raw in enumerate(script.splitlines(), 1):
+        body = raw.split("#", 1)[0]
+        start = start or k
+        if body.rstrip().endswith("&"):
+            buf += body.rstrip()[:-1] + " "
+            continue
+        lines.append((start, buf + body))
+        buf, start = "", None
+    first_def: Dict[str, int] = {}
+    first_use: Dict[str, int] = {}
+    pat = re.compile(r"""(?:^|["'])\s*variable\s+([A-Za-z_]\w*)\s([^\n"']*)""")
+    for k, ln in lines:
+        words = ln.split()
+        late = words[:1] == ["if"] or (words[:1] == ["run"] and "every" in words) or (
+            words[:1] == ["fix"] and len(words) > 3 and words[3] == "print")
+        scan = re.sub(r'"[^"]*"|\'[^\']*\'', " ", ln) if late else ln
+        for n in re.findall(r"\$\{([A-Za-z_]\w*)\}", scan):
+            first_use.setdefault(n, k)
+        for m in pat.finditer(ln):
+            n, body = m.group(1), m.group(2)
+            if "${%s}" % n not in body:
+                first_def.setdefault(n, k)
+    return sorted((n, u, first_def[n]) for n, u in first_use.items()
+                  if n in first_def and u < first_def[n])
+
+
 def substitute_variables(
     script: str,
     temperature: Optional[float] = 300.0,
     pressure: Optional[float] = 1.0,
     timestep: Optional[float] = 2.0,
     data_filename: str = "system.data",
+    keep: Optional[set] = None,
 ) -> str:
     """Replace common template placeholders with actual values.
 
     ``${name}`` is left alone when the deck defines ``variable name``: it is a
-    LAMMPS variable reference, and its own value must win over the plan's. A
-    value of ``None`` (e.g. no pressure in an NVT plan) is never written; the
-    placeholder stays for validation to flag.
+    LAMMPS variable reference, and its own value must win over the plan's. Names
+    in ``keep`` are left alone too: a stage split from a deck that defined them
+    must not be filled with the plan's value (validation then reports the missing
+    definition). A value of ``None`` (e.g. no pressure in an NVT plan) is never
+    written; the placeholder stays for validation to flag.
     """
     subs = {
         "${temperature}": temperature, "{temperature}": temperature,
@@ -1455,7 +1512,9 @@ def substitute_variables(
         "${data_file}": data_filename, "{data_file}": data_filename,
         "${data_filename}": data_filename, "{data_filename}": data_filename,
     }
-    defined = deck_variables(script)
+    # a stage's own template line (variable T equal ${T}) is still filled
+    templated = set(re.findall(r"(?m)^\s*variable\s+([A-Za-z_]\w*)\s[^\n]*\$\{\1\}", script))
+    defined = deck_variables(script) | (set(keep or ()) - templated)
     for pattern, value in subs.items():
         name = pattern.strip("${}")
         if value is None or (pattern.startswith("$") and name in defined):

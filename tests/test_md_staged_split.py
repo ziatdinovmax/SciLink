@@ -47,7 +47,7 @@ def _agent(tmp, split_seq, attempt_fix=lambda s, e, p: s):
     a._entry_name = M.MDSimulationAgent._entry_name.__get__(a)
     a._get_skill_context = lambda section=None: ""
     a._campaign_shared_files = lambda *x, **k: {}
-    a._clean_and_fix = lambda s, plan: s
+    a._clean_and_fix = lambda s, plan, keep=None: s
     a._attempt_fix = attempt_fix
     a._generate_json = MagicMock(side_effect=list(split_seq))
     a.generate_simulation = lambda **k: {

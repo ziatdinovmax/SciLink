@@ -318,6 +318,10 @@ class MDSimulationAgent(SimulationAgent):
 
         for k, v in kwargs.items():
             params[k] = v
+        # a caller's timestep comes without the model's unit: a step count from the
+        # model's unit would be wrong (1.0 read as ps where 0.001 ps was planned)
+        if "timestep" in kwargs and "timestep_unit" not in kwargs:
+            params.pop("timestep_unit", None)
 
         return params
 
@@ -608,7 +612,9 @@ class MDSimulationAgent(SimulationAgent):
             ts_text = "not set by the plan"
 
         def _length(key, default):
-            ns = _number(key) or default
+            ns = _number(key)
+            if ns is None:                     # an explicit 0 is a length, not "unset"
+                ns = default
             if not (ts and fs_per_unit):
                 return f"{ns} ns"
             return f"{ns} ns ({round(ns * 1e6 / (ts * fs_per_unit))} steps)"
@@ -937,16 +943,18 @@ class MDSimulationAgent(SimulationAgent):
     # CLEANING
     # ================================================================
 
-    def _clean_and_fix(self, script, plan):
+    def _clean_and_fix(self, script, plan, keep=None):
         script = self._clean_output(script)
         if self.tools_module and hasattr(
             self.tools_module, "substitute_variables"
         ):
+            kw = {"keep": keep} if keep else {}
             script = self.tools_module.substitute_variables(
                 script,
                 temperature=plan.get("temperature", 300.0),
                 pressure=plan.get("pressure", 1.0),
                 timestep=plan.get("timestep", 2.0),
+                **kw,
             )
         return script
 
@@ -963,6 +971,11 @@ class MDSimulationAgent(SimulationAgent):
             **kw,
         )
         full_script = Path(result["script_path"]).read_text()
+        # names the whole deck defined: a stage that uses one without defining it
+        # must not be filled with the plan's value (its own value may differ)
+        keep = set()
+        if self.tools_module and hasattr(self.tools_module, "deck_variables"):
+            keep = self.tools_module.deck_variables(full_script)
         plan = result["simulation_parameters"]
         impl = self._get_skill_context(section="implementation")
 
@@ -1006,7 +1019,7 @@ class MDSimulationAgent(SimulationAgent):
             for name, content in stages.items():
                 if not isinstance(content, str):
                     continue
-                content = self._clean_and_fix(content, plan)
+                content = self._clean_and_fix(content, plan, keep=keep)
                 entry = self._entry_name(name)
                 path = self.working_dir / entry
                 path.write_text(content, encoding="utf-8")
@@ -1035,7 +1048,7 @@ class MDSimulationAgent(SimulationAgent):
                 v = self._validate(str(path), info, plan)
                 if not v.get("valid", True) and v.get("errors"):
                     fixed = self._clean_and_fix(
-                        self._attempt_fix(step["script"], v["errors"], plan), plan)
+                        self._attempt_fix(step["script"], v["errors"], plan), plan, keep=keep)
                     path.write_text(fixed, encoding="utf-8")
                     step["script"] = fixed
                     stage_scripts[step["name"]] = str(path)
