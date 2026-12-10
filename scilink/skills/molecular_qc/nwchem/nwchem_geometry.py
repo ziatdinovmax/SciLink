@@ -34,6 +34,9 @@ _GHOST_DUMMY = {"x", "bq"}
 # `.capitalize()` and checked against the real element symbols below.
 _ELEMENT_RE = re.compile(r"^([A-Za-z]{1,2})")
 
+# A deck continuing an earlier one carries no geometry of its own.
+_RESTART_RE = re.compile(r"^\s*restart\b", re.IGNORECASE | re.MULTILINE)
+
 _SYMBOLS_CACHE = None
 
 
@@ -136,6 +139,10 @@ def check_geometry_consistency(*, input_files: Dict[str, str],
                 parsed = block
                 break
     if parsed is None:
+        if any(isinstance(c, str) and _RESTART_RE.search(c)
+               for c in (input_files or {}).values()):
+            return {"status": "skipped",
+                    "reason": "`restart` deck: the geometry comes from the database"}
         return {"status": "skipped",
                 "reason": "no parseable `geometry` block in the deck"}
     if not parsed["reliable"]:
