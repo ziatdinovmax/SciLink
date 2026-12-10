@@ -40,14 +40,22 @@ SECONDS_PER_ATOM_STEP = {"cuda": 2.5e-4, "cpu": 1.0e-2}
 SECONDS_PER_STEP = {"cuda": 0.02, "cpu": 0.05}
 # Used when no plan is usable (these do not come from the request).
 DEFAULT_MD = {"task": "md", "temperature": 300.0, "timestep": 1.0, "equil_steps": 1000, "n_steps": 1000}
+MAX_TIMESTEP_FS_WITH_H = 0.5
+# A run that starts from a minimised (cold) structure needs several thermostat
+# coupling times (100 fs) to reach its temperature: shorter plans are raised.
+MIN_EQUILIBRATION_PS = 0.5
 DEFAULT_FMAX = 0.02
 # Optional ceiling on equilibration + production, in ps (unset: no limit).
 MAX_PS_ENV = "SCILINK_MLIP_MAX_PS"
 
 
-def cell_limits(atoms, vacuum=8.0):
+def cell_limits(atoms, vacuum=6.0):
     """``(mode, reason)``: mode "full" (any cell change is fine), "in_plane" (only
-    x/y: the z axis is vacuum or not periodic) or "none" (keep the cell fixed)."""
+    x/y: the z axis is vacuum or not periodic) or "none" (keep the cell fixed).
+
+    ``vacuum``: an empty gap wider than this along an axis is vacuum. Packed
+    liquid boxes leave up to ~4 A at the cell edges (packmol padding); a slab
+    given ~7 A of vacuum must still count as a slab, or NPT would close the gap."""
     import numpy as np
     if len(atoms.constraints):
         return "none", "some atoms are frozen"
@@ -80,7 +88,12 @@ def read_atoms(structure_file: str):
         from ...skills._shared.structure_io import is_lammps_data
         if is_lammps_data(structure_file):
             from ase.io.lammpsdata import read_lammps_data
-            return read_lammps_data(structure_file, sort_by_id=True)
+            atoms = read_lammps_data(structure_file, sort_by_id=True)
+            # without a Masses section ASE takes each type number as the element
+            with open(structure_file, errors="replace") as fh:
+                has_masses = any(ln.split("#", 1)[0].strip() == "Masses" for ln in fh)
+            atoms.info["elements_uncertain"] = not has_masses
+            return atoms
         from ase.io import read
         return read(structure_file)
     except Exception as e:
@@ -103,12 +116,28 @@ def describe_structure(atoms) -> str:
     return "\n".join(lines)
 
 
-def _hms(text: Any) -> Optional[float]:
-    """Seconds in a scheduler's ``[D-]HH:MM:SS``, or None."""
-    m = re.fullmatch(r"(?:(\d+)-)?(\d+):(\d+):(\d+)", str(text).strip())
-    if not m:
+def _hms(text: Any, lsf: Optional[bool] = False) -> Optional[float]:
+    """Seconds in a scheduler's time limit, or None. Slurm: ``MM``, ``MM:SS``,
+    ``HH:MM:SS``, ``D-HH``, ``D-HH:MM``, ``D-HH:MM:SS``; LSF (``lsf``): ``HH:MM``
+    or minutes. ``lsf=None`` (scheduler not known yet): a one- or two-field
+    limit, which the two read differently, is unknown."""
+    t = str(text).strip()
+    d, has_day = 0, False
+    if re.fullmatch(r"\d+-[\d:]+", t):
+        day, t = t.split("-", 1)
+        d, has_day = int(day), True
+    parts = t.split(":")
+    if not t or not all(p.isdigit() for p in parts) or len(parts) > 3:
         return None
-    d, h, mi, s = (int(x or 0) for x in m.groups())
+    n = [int(p) for p in parts]
+    if has_day or len(parts) == 3:        # with days: HH[:MM[:SS]]; else HH:MM:SS
+        h, mi, s = (n + [0, 0])[:3]
+    elif lsf is None:
+        return None
+    elif lsf:                              # LSF: HH:MM, or minutes
+        h, mi, s = (n[0], n[1], 0) if len(n) == 2 else (0, n[0], 0)
+    else:                                  # Slurm: MM:SS, or minutes
+        h, mi, s = (0, n[0], n[1]) if len(n) == 2 else (0, n[0], 0)
     return float(d * 86400 + h * 3600 + mi * 60 + s) or None
 
 
@@ -121,7 +150,10 @@ def run_limits(executor) -> Tuple[Optional[float], Optional[str]]:
     limits = [float(timeout)] if timeout else []
     resources = getattr(executor, "resources", None)
     if isinstance(resources, dict):                      # batch job
-        walltime = _hms(resources.get("time", "01:00:00"))     # the schedulers' default
+        sched = getattr(executor, "_scheduler", None)
+        # before the first job the scheduler may not be known: an ambiguous limit is unknown
+        lsf = None if sched is None else "lsf" in type(sched).__name__.lower()
+        walltime = _hms(resources.get("time", "01:00:00"), lsf=lsf)     # the schedulers' default
         limits += [walltime] if walltime else []
         device = "cuda" if re.search("gpu|cuda", str(resources), re.I) else "cpu"
     else:
@@ -167,7 +199,8 @@ RUN COST:
 Use the conditions the request states. Where it states none, choose what the
 requested quantity needs (a 1 atm density needs npt; a structure at fixed cell
 needs nvt). Choose the shortest lengths that give a usable result: this potential
-is expensive. Use a time step of at most 0.5 fs when hydrogen is present.
+is expensive. Use a time step of at most 0.5 fs when hydrogen is present, and at
+least 0.5 ps of equilibration (the run starts from a minimised structure).
 One run has one temperature, one pressure and one task.
 
 Return ONE JSON object:
@@ -276,13 +309,23 @@ def to_simulation_params(plan: Dict[str, Any], atoms=None) -> Tuple[Dict[str, An
 
     dt = plan["timestep_fs"]
     equil, prod = plan["equilibration_ps"], plan["production_ps"]
+    if dt > MAX_TIMESTEP_FS_WITH_H and _has_hydrogen(atoms):
+        warnings.append(f"MLIP run: the planned {dt:g} fs time step was reduced to "
+                        f"{MAX_TIMESTEP_FS_WITH_H:g} fs (hydrogen in the structure).")
+        dt = MAX_TIMESTEP_FS_WITH_H
+    if equil < MIN_EQUILIBRATION_PS:
+        warnings.append(f"MLIP run: the planned {equil:g} ps equilibration was raised to "
+                        f"{MIN_EQUILIBRATION_PS:g} ps (the run starts from a minimised structure).")
+        equil = MIN_EQUILIBRATION_PS
     limit = _length_limit()
     if limit is not None and equil + prod > limit:
-        new_equil = min(equil, limit / 2)
-        new_prod = limit - new_equil
+        new_equil = min(equil, max(MIN_EQUILIBRATION_PS, limit / 2))
+        new_prod = max(limit - new_equil, SETTINGS["production_ps"][0])
         warnings.append(
             f"MLIP run: the planned {equil + prod:g} ps ({equil:g} equilibration + {prod:g} production) "
-            f"was shortened to {limit:g} ps ({new_equil:g} + {new_prod:g}) by {MAX_PS_ENV}.")
+            f"was shortened to {new_equil + new_prod:g} ps ({new_equil:g} + {new_prod:g}) by {MAX_PS_ENV}"
+            f"={limit:g}" + (" (the equilibration floor keeps it above the cap)"
+                              if new_equil + new_prod > limit + 1e-9 else "") + ".")
         equil, prod = new_equil, new_prod
     n_steps = max(1, round(prod * 1000.0 / dt))
     params = {"task": "md", "temperature": plan["temperature_K"], "timestep": dt,
@@ -311,6 +354,13 @@ def time_warning(params: Dict[str, Any], atoms, time_limit, device) -> List[str]
             f"{int(time_limit / per_step)} steps). The length was not changed; the run may be stopped."]
 
 
+def _has_hydrogen(atoms) -> bool:
+    """Hydrogen in a structure whose elements are known: a LAMMPS data file's types
+    are not elements (read_atoms marks it), so it gives no answer."""
+    return (atoms is not None and not atoms.info.get("elements_uncertain")
+            and "H" in set(atoms.get_chemical_symbols()))
+
+
 def plan_run(generate_json: Optional[Callable[[str], Any]], request: str, structure_file: str,
              time_limit: Optional[float] = None, device: Optional[str] = None) -> Dict[str, Any]:
     """One planning call (and one more if the reply is unusable). Returns ``{"source":
@@ -323,6 +373,7 @@ def plan_run(generate_json: Optional[Callable[[str], Any]], request: str, struct
     task, not_covered = None, []
     ask = prompt
     for _ in range(2):
+        plan = {}
         try:
             if generate_json is None:
                 raise RuntimeError("no model is available")
@@ -342,7 +393,10 @@ def plan_run(generate_json: Optional[Callable[[str], Any]], request: str, struct
     if problems:
         if task in (None, "md"):
             params, warnings = dict(DEFAULT_MD), []
-            what = "300 K, NVT, 1 fs, 1000 equilibration + 1000 production steps"
+            if _has_hydrogen(atoms):
+                params["timestep"] = MAX_TIMESTEP_FS_WITH_H
+            what = (f"300 K, NVT, {params['timestep']:g} fs, 1000 equilibration + 1000 production "
+                    "steps")
         else:
             params, warnings = to_simulation_params({"task": task, "fmax_eV_per_A": DEFAULT_FMAX}, atoms)
             what = f"{task}, {DEFAULT_FMAX} eV/A, no pressure"

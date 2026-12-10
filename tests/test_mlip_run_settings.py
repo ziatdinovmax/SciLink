@@ -194,7 +194,7 @@ def test_packed_start_is_relaxed_before_velocities(tmp_path):
     head, rows = thermo(tmp_path / "thermo.log")
     assert rows[:, head.index("T(K)")].max() < 100
     assert re.search(r"minimization: \d+ steps, -?[\d.]+ -> -?[\d.]+ eV, max force [\d.]+ eV/A, converged", out)
-    assert not (tmp_path / "minimize.log").exists()
+    assert "LBFGS" in (tmp_path / "minimize.log").read_text()        # the minimisation's own log
     assert not (tmp_path / "thermo_equil.log").exists()
 
 
@@ -584,8 +584,8 @@ def test_a_long_run_writes_a_bounded_number_of_frames():
 
 
 def test_vacuum_threshold():
-    """A layered crystal's gap (about 6 A) is not vacuum; 9 A is."""
-    for gap, want in ((6.0, "full"), (9.0, "in_plane")):
+    """A packed box's edge gap (up to ~4 A) is not vacuum; 9 A is."""
+    for gap, want in ((4.0, "full"), (9.0, "in_plane")):
         a = fcc111("Cu", (2, 2, 3), vacuum=gap / 2)
         a.pbc = True
         assert mp.cell_limits(a)[0] == want

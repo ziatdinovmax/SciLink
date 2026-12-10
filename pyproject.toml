@@ -80,7 +80,7 @@ dependencies = [
     # Atomic structures: the simulation agents build and write every structure
     # with ASE, and the web UI draws structure files with it. Small, wheel-only,
     # and its dependencies (numpy, scipy, matplotlib) are already core.
-    "ase>=3.23",   # read_lammps_data(atom_style=...)
+    "ase>=3.26",   # MTK barostats for MLIP NPT; FixAtoms read back from extxyz
 ]
 
 [project.optional-dependencies]

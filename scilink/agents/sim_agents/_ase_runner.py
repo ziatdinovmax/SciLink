@@ -286,7 +286,7 @@ def _load_structure():
 
 def main():
     from ase.io.trajectory import Trajectory
-    from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
+    from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
     from ase.optimize import LBFGS
     import numpy as np
 
@@ -302,7 +302,7 @@ def main():
     # Relax the positions (cell fixed) before giving velocities: a packed or
     # bulk-cut start stores energy that would otherwise heat the run.
     e0 = atoms.get_potential_energy()
-    opt = LBFGS(atoms, logfile=None)
+    opt = LBFGS(atoms, logfile="minimize.log")
     relaxed = opt.run(fmax={MIN_FMAX}, steps={MIN_STEPS})
     print(f"minimization: {{opt.nsteps}} steps, {{e0:.3f}} -> "
           f"{{atoms.get_potential_energy():.3f}} eV, "
@@ -310,6 +310,9 @@ def main():
           f"{{'converged' if relaxed else 'step limit reached'}} (fmax {MIN_FMAX} eV/A)")
 
     MaxwellBoltzmannDistribution(atoms, temperature_K={temperature})
+    # no net momentum: the thermostat would otherwise scale the drift up with
+    # every velocity, and the drift is not temperature
+    Stationary(atoms)
 
 {dynamics_block}
 
