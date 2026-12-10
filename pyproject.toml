@@ -144,6 +144,7 @@ all = [
     "scilink[web]",
     "scilink[structure-matching]",
     "scilink[ff]",
+    "scilink[qc]",
 ]
 
 [project.urls]

@@ -401,8 +401,9 @@ def test_huge_log_is_read_within_a_cap(tmp_path, monkeypatch):
     got = no._read_text(p, 400_000)
     assert len(got) < 410_000 and got.startswith(t[:100]) and got.endswith(t[-100:])
     assert no.read_nwchem_output(got)["partial_read"]
-    monkeypatch.setattr(no, "_READ_CAP", 400_000)
-    assert no.snapshot_run(str(tmp_path))["log_file"] == "run_stdout.log"
+    monkeypatch.setattr(no, "_READ_CAP", 400_000)        # read when called, not when defined
+    snap = no.snapshot_run(str(tmp_path))
+    assert snap["log_file"] == "run_stdout.log" and snap["parse"].get("partial_read") is True
 
 
 def test_skill_warns_about_stored_hessian_points():

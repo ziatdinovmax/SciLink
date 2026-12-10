@@ -80,8 +80,10 @@ _HEAD = 1_000_000
 _MAX_LEVELS = 12              # energies listed; a scan has dozens and must not crowd the prompt
 
 
-def _read_text(path: Path, cap: int = _READ_CAP) -> str:
-    """The file's text. Beyond ``cap`` bytes the middle is dropped."""
+def _read_text(path: Path, cap: Optional[int] = None) -> str:
+    """The file's text. Beyond ``cap`` bytes (default ``_READ_CAP``, read at call
+    time) the middle is dropped."""
+    cap = _READ_CAP if cap is None else cap
     try:
         size = path.stat().st_size
         with path.open("rb") as fh:
@@ -116,7 +118,8 @@ def _doubt(out_dir: Path, log: Path) -> str:
     """Why ``log`` may not be the current executor run's output ("" if no reason).
 
     Only a reason to doubt, never to discard: file times say nothing certain (a
-    cluster download rewrites them in any order).
+    download that does not keep them rewrites them in any order). pick_log ranks
+    by time only among files the run's own log does not cover.
     """
     if log.name == "run_stdout.log" or not any((out_dir / n).is_file() for n in _EXECUTOR_FILES):
         return ""
@@ -124,7 +127,11 @@ def _doubt(out_dir: Path, log: Path) -> str:
     if not decks:
         return ""
     newest = max(decks.values())
-    m = re.search(r"^\s*(?:input\s*=|argument\s+1\s*=)\s*(\S.*?)\s*$", _read_text(log, 2 * _HEAD), re.M)
+    # the deck of the LAST run in the log: an appended log (>>) holds several, and
+    # the reader judges the last one
+    text = _read_text(log)
+    text = text[text.rindex(_BANNER):] if _BANNER in text else text[:2 * _HEAD]
+    m = re.search(r"^\s*(?:input\s*=|argument\s+1\s*=)\s*(\S.*?)\s*$", text, re.M)
     own = Path(m.group(1)).name if m else None
     if own and not own.endswith(".nw"):
         own = None                          # a name cut short or not a deck: proves nothing
@@ -146,12 +153,19 @@ def pick_log(out_dir: Path) -> Dict[str, Any]:
 
     An empty ``run_stdout.log`` (the run command redirected NWChem's output, e.g.
     ``nwchem job.nw > job.out``), or one holding only launcher text, is passed
-    over for the first file with NWChem's banner. ``doubt`` is set when that file
+    over for the newest other file with NWChem's banner. ``doubt`` is set when that file
     may belong to an earlier run or step.
     """
     logs = [p for p in find_logs(out_dir) if p.name != "run_stderr.log"
             and p.stat().st_size and _read_text(p, 4096).strip()]
-    path = next((p for p in logs if _has_banner(p)), None)
+    banner = [p for p in logs if _has_banner(p)]
+    # The run's own log first. Otherwise the newest file with NWChem's banner: a
+    # fixed name (nwchem.out) left from an earlier step must not win over a newer
+    # redirected output. Equal times keep find_logs' order.
+    own_log = [p for p in banner if p.name == "run_stdout.log"]
+    if not own_log:
+        banner.sort(key=lambda p: -p.stat().st_mtime)      # stable: equal times keep that order
+    path = (own_log or banner or [None])[0]
     note = ""
     if path is None:
         # no banner anywhere: only the run's own log may be read
@@ -604,6 +618,9 @@ def snapshot_run(output_dir: str) -> Dict[str, Any]:
     if len(parsed["energies"]) > _MAX_LEVELS:          # after everything that reads them
         parsed["n_levels"] = len(parsed["energies"])
         parsed["energies"] = parsed["energies"][-_MAX_LEVELS:]
+    # the long list last: a snapshot over the critic's budget is cut from its end,
+    # and the scalar facts (thermochemistry, errors, frequencies) must survive
+    parsed["energies"] = parsed.pop("energies")
     return summary
 
 
