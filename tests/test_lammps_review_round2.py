@@ -108,8 +108,7 @@ def test_more_uses_before_definition(tmp_path, body, where):
     "variable &\n  T equal 300\nfix 1 all nvt temp ${T} ${T} 100\n",            # continued definition
     "variable T equal ${T}\n",                                                # a template: filled by the plan
     'fix p all print 5 "t=${mytemp}"\nvariable mytemp equal temp\n',          # print runs later
-    'run 100 every 10 "print ${x}"\nvariable x equal step\n',
-    'if "${i} > 1" then "print ${prev}"\nvariable i equal 2\nvariable prev equal 1\n',
+    'variable i equal 0\nif "${i} > 1" then "print ${prev}"\nvariable prev equal 1\n',   # commands run later
     'if "1 > 0" then "variable T equal 300"\nfix 1 all nvt temp ${T} ${T} 100\n',
 ])
 def test_defined_before_use_passes(tmp_path, body):
@@ -122,9 +121,11 @@ def test_skill_orders_variables_before_fixes():
     assert order.index("variable definitions") < order.index("fix commands")
 
 
-def test_a_stage_template_line_is_still_filled():
+def test_a_stage_template_line_for_a_kept_name_stays_unresolved():
+    """Full deck: variable T equal 900. A stage re-templating T must not get 300."""
     out = L.substitute_variables("variable T equal ${T}\nfix 1 all nvt temp ${T} ${T} 100", temperature=300, keep={"T"})
-    assert out.startswith("variable T equal 300")
+    assert out.startswith("variable T equal ${T}")
+    assert L.substitute_variables("variable T equal ${T}", temperature=300).startswith("variable T equal 300")
 
 
 def test_a_kept_name_is_not_filled():
@@ -194,3 +195,22 @@ def test_an_explicit_zero_equilibration_is_shown_as_zero():
     a._generate_md_input("system.data", "g", "d", {}, {"equilibration_time": 0, "production_time": 1.0,
                                                        "timestep": 1.0, "timestep_unit": "fs"})
     assert "0.0 ns (0 steps)" in seen["p"] and "0.5 ns" not in seen["p"]
+
+
+
+# Checked with LAMMPS 29 Aug 2024 (stops = exit 1 before the definition is reached)
+@pytest.mark.parametrize("body,flagged", [
+    ('variable s string "T is ${T}"\nvariable T equal 300\n', True),                     # stops
+    ("variable s string 'T is ${T}'\nvariable T equal 300\n", True),                     # stops
+    ('if "${T} > 300" then "print hot"\nvariable T equal 300\n', True),                  # stops: condition
+    ('fix a all ave/time 1 1 1 c_thermo_temp file t.dat title1 "T=${T}"\nvariable T equal 300\n', False),  # runs
+    ('run 100 every 10 "print ${x}"\nvariable x equal step\n', True),                    # stops: runs here
+    ('dump_modify d format line "%d ${T}"\nvariable T equal 300\n', False),                 # runs, literal
+    ('thermo_modify format float "%g ${T}"\nvariable T equal 300\n', False),
+    ('shell echo "${T}"\nvariable T equal 300\n', False),
+    ('jump SELF setup\nlabel body\nprint "T=${T}"\njump SELF end\nlabel setup\n'
+     'variable T equal 300\njump SELF body\nlabel end\n', False),                        # runs
+])
+def test_what_lammps_substitutes_when_it_reads_the_line(tmp_path, body, flagged):
+    r = _validate(tmp_path, body)
+    assert any("used before" in e for e in r["errors"]) is flagged, r["errors"]
