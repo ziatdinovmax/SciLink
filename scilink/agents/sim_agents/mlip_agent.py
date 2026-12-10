@@ -429,6 +429,14 @@ Return JSON:
     # PUBLIC API — PRETRAINED DEPLOYMENT (the default path)
     # ================================================================
 
+    def plan_run_settings(self, request: str, structure_file: str,
+                          executor=None) -> Dict[str, Any]:
+        """Run settings for ``request``, planned by the model (see
+        :func:`._mlip_run_plan.plan_run`) knowing ``executor``'s time limit;
+        pass ``["params"]`` to ``deploy_pretrained(simulation_params=...)``."""
+        from ._mlip_run_plan import plan_run, run_limits
+        return plan_run(self._generate_json, request, structure_file, *run_limits(executor))
+
     def deploy_pretrained(
         self,
         system_info: Dict[str, Any],
@@ -604,7 +612,7 @@ Return JSON:
         run_params = {
             k: sim[k]
             for k in ("timestep", "n_steps", "output_interval",
-                      "device", "fmax")
+                      "device", "fmax", "equil_steps", "barostat", "relax_cell")
             if sim.get(k) is not None
         }
         md_agent = self._get_md_agent()
