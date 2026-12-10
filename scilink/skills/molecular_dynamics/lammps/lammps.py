@@ -1391,7 +1391,7 @@ def validate_script(
     early = _used_before_defined("\n".join(lines))
     if early:
         errors.append("Variables used before their 'variable' command (LAMMPS substitutes ${name} "
-                      "when it reads the line, so it stops there): "
+                      "when it reaches the line and stops if it is not defined yet): "
                       + "; ".join(f"${{{n}}} on line {u}, defined on line {d}" for n, u, d in early)
                       + ". Define variables before the commands that use them.")
 
@@ -1452,10 +1452,16 @@ def _used_before_defined(script: str) -> List[tuple]:
     """``(name, line of first use, line of first definition)`` for every ${name}
     used on an earlier line than the deck's first ``variable name`` command that
     gives it a value. Line numbers are the file's (a continued command counts at
-    its first line); comments are ignored. Quoted text of ``if``, ``fix ... print``
-    and ``run ... every`` is substituted only when LAMMPS executes it, so it is not
-    a use at read time. A ``variable T equal ${T}`` line is a use like any other:
-    with no other definition the template fills it before LAMMPS sees it."""
+    its first line); comments are ignored. Checked with LAMMPS 29 Aug 2024:
+    unquoted ${name} is substituted when LAMMPS reaches the line; quoted text
+    only by commands that act on it there -- ``print``, ``variable``, an
+    ``if``'s condition and ``run ... every`` -- and left as written by all
+    others (a fix's print or title, dump_modify, thermo_modify, shell, ...). An
+    ``if``'s commands run there only when the condition holds, so they are not
+    counted. A deck that uses ``jump`` can run lines out of file order, so it is
+    not judged. A
+    ``variable T equal ${T}`` line is a use like any other: with no other
+    definition the template fills it before LAMMPS sees it."""
     lines, buf, start = [], "", None
     for k, raw in enumerate(script.splitlines(), 1):
         body = raw.split("#", 1)[0]
@@ -1465,14 +1471,19 @@ def _used_before_defined(script: str) -> List[tuple]:
             continue
         lines.append((start, buf + body))
         buf, start = "", None
+    if any(ln.split()[:1] == ["jump"] for _k, ln in lines):
+        return []
     first_def: Dict[str, int] = {}
     first_use: Dict[str, int] = {}
     pat = re.compile(r"""(?:^|["'])\s*variable\s+([A-Za-z_]\w*)\s([^\n"']*)""")
     for k, ln in lines:
         words = ln.split()
-        late = words[:1] == ["if"] or (words[:1] == ["run"] and "every" in words) or (
-            words[:1] == ["fix"] and len(words) > 3 and words[3] == "print")
-        scan = re.sub(r'"[^"]*"|\'[^\']*\'', " ", ln) if late else ln
+        acts = words[:1] in (["print"], ["variable"]) or (words[:1] == ["run"] and "every" in words)
+        if words[:1] == ["if"]:              # the condition now; the commands only if it holds
+            cond = re.match(r"""\s*if\s+("[^"]*"|'[^']*'|\S+)""", ln)
+            scan = cond.group(1) if cond else ""
+        else:
+            scan = ln if acts else re.sub(r'"[^"]*"|\'[^\']*\'', " ", ln)
         for n in re.findall(r"\$\{([A-Za-z_]\w*)\}", scan):
             first_use.setdefault(n, k)
         for m in pat.finditer(ln):
@@ -1512,9 +1523,10 @@ def substitute_variables(
         "${data_file}": data_filename, "{data_file}": data_filename,
         "${data_filename}": data_filename, "{data_filename}": data_filename,
     }
-    # a stage's own template line (variable T equal ${T}) is still filled
-    templated = set(re.findall(r"(?m)^\s*variable\s+([A-Za-z_]\w*)\s[^\n]*\$\{\1\}", script))
-    defined = deck_variables(script) | (set(keep or ()) - templated)
+    # a kept name stays unresolved even in a stage's own template line
+    # (variable T equal ${T}): the full deck gave it a value, which the plan's
+    # may not equal, so the split is retried instead
+    defined = deck_variables(script) | set(keep or ())
     for pattern, value in subs.items():
         name = pattern.strip("${}")
         if value is None or (pattern.startswith("$") and name in defined):
